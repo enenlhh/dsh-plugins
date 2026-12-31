@@ -85,13 +85,21 @@ English summary is provided at the bottom of this file.
 
 ## 安装
 
-这是 monorepo 中的一个子目录，安装 spec 必须带 `path:`：
+已发布到 npm，推荐从 npm 安装：
+
+```bash
+dsh plugin --profile web add dsh-lite-notify
+```
+
+Desktop（桌面应用）profile：在应用内打开 **插件 → 添加插件（Add plugin）**，输入 `dsh-lite-notify` 并按提示安装、启用；安装后完全退出应用（`Cmd+Q`）再重开。
+
+也可以从 GitHub monorepo 子目录安装（这是 monorepo 中的一个子目录，安装 spec 必须带 `path:`）：
 
 ```text
 github:enenlhh/dsh-plugins#path:/dsh-lite-notify
 ```
 
-在 **插件（Plugins）→ 添加插件（Add plugin）** 中输入上面的 spec。本地开发用 `link:` 安装前需先 `npm ci && npm run build`。
+在 **插件（Plugins）→ 添加插件（Add plugin）** 中输入上面的 spec。本地开发用 `link:` 安装前需先 `npm ci && npm run build`。完整版本变更见 [更新日志](./CHANGELOG.md)。
 
 ## 开发与校验
 
@@ -99,7 +107,7 @@ github:enenlhh/dsh-plugins#path:/dsh-lite-notify
 npm run verify:metadata   # 包元数据、lockfile、npm 版本 pin、files 清单
 npm run typecheck         # tsc --noEmit
 npm run build             # 重建 lib/（必须随源码提交）
-npm test                  # 58 个离线测试（node --test，无浏览器、无 profile 写入）
+npm test                  # 78 个离线测试（node --test，无浏览器、无 profile 写入）
 npm run verify:artifacts  # 临时目录重建并逐字节比较 lib/
 npm run smoke:runtime     # 在 node:vm 里加载预构建 client.js 并用假上下文跑通 apply/dispose
 ```

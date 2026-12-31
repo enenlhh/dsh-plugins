@@ -1,6 +1,6 @@
 {
   "name": "dsh-lite-notify",
-  "version": "0.3.0",
+  "version": "0.1.0",
   "packageManager": "npm@11.17.0",
   "type": "module",
   "description": "Reminds you when any session finishes, fails, or waits for your approval or answer: system notification, chime, and title flash, silent while the window is focused by default. System notifications need a one-time grant in the plugin settings.",
@@ -77,6 +77,7 @@
     "cordis.patch.yml",
     "README.md",
     "LICENSE",
+    "CHANGELOG.md",
     "docs",
     "locale/en.json",
     "locale/zh.json"
