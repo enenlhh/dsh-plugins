@@ -45,6 +45,8 @@ export interface ProviderResolution {
   key?: string
   /** Non-secret user ID paired with an admin credential (New API). */
   userId?: string
+  /** Optional source sub-variant distinguishing products sharing one mode (Volcengine coding vs agent plan). */
+  variant?: string
 }
 
 /**
@@ -89,6 +91,44 @@ function originOfDefault(source: SourceCatalogEntry | undefined, mode: UsageMode
   return originOf(source.defaultBaseUrl[mode])
 }
 
+function pathnameOf(urlString: string | undefined): string | undefined {
+  if (urlString === undefined) return undefined
+  try {
+    return new URL(urlString).pathname
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Volcengine coding-plan variant from inputs identical on Host and Client:
+ * pathname of the provider endpoint (`/api/plan` = Agent Plan, `/api/coding` = Coding Plan)
+ * and provider route id. `endpointHint` carries path on both sides via RPC endpointHints.
+ */
+export function volcenginePlanVariant(provider: string, endpointHint?: string): 'agent' | 'coding' {
+  const path = pathnameOf(endpointHint)
+  if (path !== undefined) {
+    if (path.startsWith('/api/plan')) return 'agent'
+    if (path.startsWith('/api/coding')) return 'coding'
+  }
+  return /agent[-_]?plan|(?:^|[-_])afp(?:$|[-_])/i.test(provider) ? 'agent' : 'coding'
+}
+
+/**
+ * Volcengine Auto mode: plan endpoints (`/api/coding` or `/api/plan`) or plan-named
+ * route ids use `coding-plan`; pay-as-you-go (`/api/v3`, plain `volces` routes) keeps
+ * the existing `api` account-balance default.
+ */
+export function volcengineAutoMode(provider: string, endpointHint?: string): UsageMode {
+  const path = pathnameOf(endpointHint)
+  if (path !== undefined) {
+    if (path.startsWith('/api/coding') || path.startsWith('/api/plan')) return 'coding-plan'
+    if (path.startsWith('/api/v3')) return 'api'
+  }
+  if (/coding|agent[-_]?plan|(?:^|[-_])afp(?:$|[-_])/i.test(provider)) return 'coding-plan'
+  return 'api'
+}
+
 /** Official default and mirror origins declared for this source+mode in the catalog. */
 export function officialOriginsFor(source: SourceCatalogEntry | undefined, mode: UsageMode): string[] {
   if (source === undefined) return []
@@ -111,8 +151,7 @@ function hash32(text: string, seed: number): string {
 /**
  * Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
  * used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
- * which is identical on Host and Client (`entry.baseUrl` when pinned, else the
- * origin-only `endpointHint`), so both sides compute the exact same key.
+ * which is identical on Host and Client (`entry.baseUrl` when set, else origin of `endpointHint`), so both sides compute the exact same key.
  */
 function baseKeyOf(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
@@ -123,15 +162,13 @@ function baseKeyOf(value: string | undefined): string | undefined {
 /**
  * Stable target/snapshot key for one account instance.
  *
- * An account instance is identified by source + mode + effective request base +
- * credential-ref identity (explicit ref, owner-declared `apiKeyEnv`, or owning
- * provider when no ref is declared). Only the unambiguous default — an official
- * origin with neither an explicit ref nor a non-default `ownerKeyEnv` — keeps the
- * bare `sourceId:mode` key; everything else gets a deterministic suffix.
+ * An account instance is identified by source + mode + variant + effective request
+ * base + credential-ref identity. Signed AK/SK sources ignore profile `apiKeyEnv`
+ * (`ownerKeyEnv`) because their credentials never come from the inference key env.
  */
 export function instanceTargetKey(
   source: SourceCatalogEntry | undefined,
-  resolution: Pick<ProviderResolution, 'provider' | 'sourceId' | 'mode' | 'baseUrl' | 'apiKeyRef' | 'secretKeyRef' | 'userId'>,
+  resolution: Pick<ProviderResolution, 'provider' | 'sourceId' | 'mode' | 'baseUrl' | 'apiKeyRef' | 'secretKeyRef' | 'userId' | 'variant'>,
   ownerKeyEnv?: string,
 ): string {
   const sourceId = resolution.sourceId as string
@@ -139,6 +176,8 @@ export function instanceTargetKey(
   const baseKey = `${sourceId}:${mode}`
   if (mode === 'account') return baseKey
 
+  const hasSecretPair = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0
+  const effectiveOwnerKeyEnv = hasSecretPair ? undefined : ownerKeyEnv
   const effectiveBase = source?.fixedBaseUrl === true
     ? originOfDefault(source, mode)
     : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode)
@@ -146,16 +185,17 @@ export function instanceTargetKey(
   const onOfficialOrigin = effectiveBase !== undefined && officialBases.includes(effectiveBase)
   const hasExplicitRef = resolution.apiKeyRef !== undefined || resolution.secretKeyRef !== undefined
   const defaultRef = source?.credentialRefs[mode]?.[0]
-  const nonDefaultOwnerEnv = ownerKeyEnv !== undefined && ownerKeyEnv !== defaultRef
-  if (onOfficialOrigin && !hasExplicitRef && !nonDefaultOwnerEnv) return baseKey
+  const nonDefaultOwnerEnv = effectiveOwnerKeyEnv !== undefined && effectiveOwnerKeyEnv !== defaultRef
+  if (onOfficialOrigin && !hasExplicitRef && !nonDefaultOwnerEnv && resolution.variant === undefined) return baseKey
 
   const credentialIdentity = resolution.apiKeyRef !== undefined
     ? `ref:${resolution.apiKeyRef}`
-    : ownerKeyEnv !== undefined
-      ? `env:${ownerKeyEnv}`
+    : effectiveOwnerKeyEnv !== undefined
+      ? `env:${effectiveOwnerKeyEnv}`
       : mode === 'admin' ? '' : `provider:${resolution.provider}`
   const parts = [
     effectiveBase ?? '',
+    resolution.variant ?? '',
     credentialIdentity,
     resolution.secretKeyRef ?? '',
     mode === 'admin' ? (resolution.userId ?? '') : '',
@@ -164,10 +204,11 @@ export function instanceTargetKey(
   return `${baseKey}:${hash32(serialized, 0x811c9dc5)}${hash32(serialized, 0x9e3779b9)}`
 }
 
-function autoModeFor(source: SourceCatalogEntry, provider: string, baseUrl: string | undefined): UsageMode | undefined {
+function autoModeFor(source: SourceCatalogEntry, provider: string, baseUrl: string | undefined, endpointHint?: string): UsageMode | undefined {
   if (source.id === 'deepseek' && provider === 'deepseek-account') return 'account'
   if (source.id === 'kimi') return kimiMode(provider, baseUrl)
   if (source.id === 'mimo') return mimoMode(provider, baseUrl)
+  if (source.id === 'volcengine') return volcengineAutoMode(provider, endpointHint)
   return source.modes.find(mode => mode !== 'admin')
 }
 
@@ -281,7 +322,10 @@ export function resolveProvider(input: ResolveProviderInput): ProviderResolution
     if (!source.modes.includes(entry.mode)) {
       return { ...base, sourceId, mode: null, reason: 'unsupported' }
     }
-    return withTarget({ ...base, sourceId, mode: entry.mode, reason: 'configured' }, source, ownerKeyEnv)
+    const variant = sourceId === 'volcengine' && entry.mode === 'coding-plan'
+      ? { variant: volcenginePlanVariant(input.provider, input.endpointHint) }
+      : {}
+    return withTarget({ ...base, ...variant, sourceId, mode: entry.mode, reason: 'configured' }, source, ownerKeyEnv)
   }
 
   // Auto: Kimi's endpoint/route distinguishes the subscription from the wallet;
@@ -289,11 +333,14 @@ export function resolveProvider(input: ResolveProviderInput): ProviderResolution
   if (source.requiresBaseUrl && baseUrl === undefined) {
     return { ...base, sourceId, mode: null, reason: 'needs-endpoint' }
   }
-  const mode = autoModeFor(source, input.provider, baseUrl)
+  const mode = autoModeFor(source, input.provider, baseUrl, input.endpointHint)
   if (mode === undefined || !source.modes.includes(mode)) {
     return { ...base, sourceId, mode: null, reason: 'unsupported' }
   }
-  return withTarget({ ...base, sourceId, mode, reason: 'auto' }, source, ownerKeyEnv)
+  const variant = sourceId === 'volcengine' && mode === 'coding-plan'
+    ? { variant: volcenginePlanVariant(input.provider, input.endpointHint) }
+    : {}
+  return withTarget({ ...base, ...variant, sourceId, mode, reason: 'auto' }, source, ownerKeyEnv)
 }
 
 /**

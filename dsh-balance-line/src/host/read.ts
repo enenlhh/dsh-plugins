@@ -16,7 +16,7 @@ export interface HttpResponseLike {
 }
 
 export interface FetchLike {
-  (url: string, init: { headers: Record<string, string>; signal?: AbortSignal; redirect?: 'error' }): Promise<HttpResponseLike>
+  (url: string, init: { headers: Record<string, string>; method?: string; body?: string; signal?: AbortSignal; redirect?: 'error' }): Promise<HttpResponseLike>
 }
 
 export interface ReaderDeps {
@@ -40,6 +40,8 @@ export interface ReadInput {
   pinnedBaseUrl?: boolean
   /** Non-secret user ID paired with an admin credential (New API). */
   userId?: string
+  /** Optional source sub-variant passed through to `RequestInput`. */
+  variant?: string
 }
 
 /** A hung billing endpoint must not wedge the plugin's refresh loop. */
@@ -77,6 +79,7 @@ export async function readUsage(input: ReadInput, deps: ReaderDeps): Promise<Usa
     ...(input.baseUrl === undefined ? {} : { baseUrl: input.baseUrl }),
     ...(input.pinnedBaseUrl === true ? { pinnedBaseUrl: true } : {}),
     ...(input.userId === undefined ? {} : { userId: input.userId }),
+    ...(input.variant === undefined ? {} : { variant: input.variant }),
   }
   if ((input.source.id === 'openai' && input.mode === 'admin') || input.source.id === 'newapi') {
     const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
@@ -181,6 +184,8 @@ async function fetchPayload(request: UsageRequest, deps: ReaderDeps): Promise<un
         request.url,
         {
           headers: request.headers,
+          ...(request.method === undefined ? {} : { method: request.method }),
+          ...(request.body === undefined ? {} : { body: request.body }),
           ...(signal === undefined ? {} : { signal }),
           // Never follow redirects for credential-bearing balance requests,
           // regardless of what an adapter declared.
@@ -239,6 +244,7 @@ export function createTargetReader(deps: ReaderDeps) {
         ...(credentials.baseUrl === undefined ? {} : { baseUrl: credentials.baseUrl }),
         ...(credentials.baseUrlPinned === true ? { pinnedBaseUrl: true } : {}),
         ...(target.userId === undefined ? {} : { userId: target.userId }),
+        ...(target.variant === undefined ? {} : { variant: target.variant }),
       },
       signal === undefined ? deps : { ...deps, signal },
     )

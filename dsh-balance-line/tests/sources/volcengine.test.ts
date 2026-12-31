@@ -165,3 +165,106 @@ test('volcengine error envelope requires a non-blank Code and never echoes Messa
 test('resolveSecret-related status fields are covered by credentials tests', () => {
   assert.ok(volcengine.fixedBaseUrl === true);
 });
+
+import { signPlanRequest } from '../../src/host/sources/volcengine.ts'
+
+const PLAN_NOW = Date.UTC(2026, 9, 9, 8, 30, 15) // 2026-10-09T08:30:15Z
+
+test('volcengine plan POST signature matches volc-sdk-golang official known-answer vectors', () => {
+  const coding = signPlanRequest('AKLTexample', 'c2VjcmV0LWV4YW1wbGU=', 'cn-beijing', 'GetCodingPlanUsage', PLAN_NOW)
+  assert.equal(coding.url, 'https://open.volcengineapi.com/?Action=GetCodingPlanUsage&Version=2024-01-01')
+  assert.equal(coding.body, '{}')
+  assert.equal(coding.headers['content-type'], 'application/json')
+  assert.equal(coding.headers['x-date'], '20261009T083015Z')
+  assert.equal(coding.headers['x-content-sha256'], '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a')
+  assert.equal(coding.headers.authorization, 'HMAC-SHA256 Credential=AKLTexample/20261009/cn-beijing/ark/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=deb80c0cd8bd77768ca40f6d47c7204621c0994428f6ab77e23b76e15dc4c047')
+
+  const agent = signPlanRequest('AKLTexample', 'c2VjcmV0LWV4YW1wbGU=', 'cn-shanghai', 'GetAFPUsage', PLAN_NOW)
+  assert.equal(agent.headers.authorization, 'HMAC-SHA256 Credential=AKLTexample/20261009/cn-shanghai/ark/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=8a241be0996c93de4dfcd9e8b1db37494bf63170804fcaebe8380ff7dca2bb23')
+})
+
+test('volcengine request builds POST to fixed control plane for plans and GET for balance', () => {
+  assert.deepEqual(volcengine.modes, ['api', 'coding-plan'])
+  assert.equal(volcengine.fixedBaseUrl, true)
+  const plan = volcengine.request({ mode: 'coding-plan', apiKey: 'AK1', secret: 'SK1', now: PLAN_NOW, baseUrl: 'https://evil.example', variant: 'agent' })
+  assert.equal(plan.method, 'POST')
+  assert.equal(plan.body, '{}')
+  assert.equal(plan.redirect, 'error')
+  assert.ok(plan.url.startsWith('https://open.volcengineapi.com/?Action=GetAFPUsage'))
+  assert.equal(plan.url.includes('evil.example'), false)
+
+  const coding = volcengine.request({ mode: 'coding-plan', apiKey: 'AK1', secret: 'SK1', now: PLAN_NOW })
+  assert.ok(coding.url.includes('Action=GetCodingPlanUsage'))
+
+  const balance = volcengine.request({ mode: 'api', apiKey: 'AK1', secret: 'SK1', now: PLAN_NOW })
+  assert.equal(balance.method, undefined)
+  assert.equal(balance.body, undefined)
+  assert.ok(balance.url.startsWith('https://billing.volcengineapi.com/?'))
+})
+
+test('volcengine Coding Plan parses session/weekly/monthly used percent and epoch-second resets, skips unknown levels', () => {
+  const reading = volcengine.parse({
+    Result: {
+      Status: 'ok',
+      QuotaUsage: [
+        { Level: 'weekly', Percent: '20.25', ResetTimestamp: 1758200000 },
+        { Level: 'session', Percent: 10.5, ResetTimestamp: 1758100000 },
+        { Level: 'daily', Percent: 1, ResetTimestamp: 1758000000 },
+        { Level: 'monthly', Percent: 0.5, ResetTimestamp: 1758300000 },
+      ],
+    },
+  }, 'coding-plan', { mode: 'coding-plan', apiKey: 'ak', secret: 'sk', variant: 'coding' })
+  assert.deepEqual(reading, {
+    balances: [],
+    windows: [
+      { id: '5h', usedPercent: 10.5, resetsAt: 1758100000 * 1000 },
+      { id: '7d', usedPercent: 20.3, resetsAt: 1758200000 * 1000 },
+      { id: '30d', usedPercent: 0.5, resetsAt: 1758300000 * 1000 },
+    ],
+  })
+  assert.throws(() => volcengine.parse({ Result: { QuotaUsage: [] } }, 'coding-plan', { mode: 'coding-plan', apiKey: 'ak', secret: 'sk' }), SourceError)
+})
+
+test('volcengine Agent Plan handles Quota/Used(ms), Percent/ResetTimestamp and Used/Total(ISO) shapes, skipping zero-quota tiers', () => {
+  const a = volcengine.parse({
+    Result: {
+      AFPFiveHour: { Quota: 100, Used: 42, ResetTime: 1790000000000 },
+      AFPDaily: { Quota: 500, Used: 400 },
+      AFPWeekly: { Quota: 0, Used: 5 },
+      AFPMonthly: { Quota: 200, Used: 50 },
+    },
+  }, 'coding-plan', { mode: 'coding-plan', apiKey: 'ak', secret: 'sk', variant: 'agent' })
+  assert.deepEqual(a.windows, [
+    { id: '5h', usedPercent: 42, resetsAt: 1790000000000 },
+    { id: '30d', usedPercent: 25 },
+  ])
+
+  const b = volcengine.parse({
+    Result: {
+      Tier: 'Pro',
+      AFPFiveHour: { Percent: 10, Used: 90, Quota: 100, ResetTimestamp: 1790000000 },
+      AFPWeekly: { Used: '30', Total: '120', ResetTime: '2026-10-12T00:00:00Z' },
+    },
+  }, 'coding-plan', { mode: 'coding-plan', apiKey: 'ak', secret: 'sk', variant: 'agent' })
+  assert.deepEqual(b.windows, [
+    { id: '5h', usedPercent: 10, resetsAt: 1790000000 * 1000 },
+    { id: '7d', usedPercent: 25, resetsAt: Date.parse('2026-10-12T00:00:00Z') },
+  ])
+  assert.throws(() => volcengine.parse({ Result: {} }, 'coding-plan', { mode: 'coding-plan', apiKey: 'ak', secret: 'sk', variant: 'agent' }), SourceError)
+})
+
+test('volcengine plan errors never echo server Message or AK/SK material', () => {
+  assert.throws(
+    () => volcengine.parse({ ResponseMetadata: { Error: { Code: 'SignatureDoesNotMatch', Message: 'bad signature with sk-secret-part' } } }, 'coding-plan', { mode: 'coding-plan', apiKey: 'AK', secret: 'SK' }),
+    (error: unknown) => {
+      assert.ok(error instanceof SourceError && error.kind === 'auth')
+      assert.equal(error.message.includes('sk-secret-part'), false)
+      assert.match(error.message, /SignatureDoesNotMatch/)
+      return true
+    },
+  )
+  assert.throws(
+    () => volcengine.parse({ Error: { Code: 'InvalidParameterValue', Message: 'invalid secret AKLT' } }, 'coding-plan', { mode: 'coding-plan', apiKey: 'AK', secret: 'SK' }),
+    (error: unknown) => error instanceof SourceError && error.kind === 'http' && !error.message.includes('AKLT'),
+  )
+})

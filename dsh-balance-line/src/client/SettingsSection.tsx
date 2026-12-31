@@ -447,7 +447,11 @@ function ProviderCard(props: {
               />
             )}
           </>) : accountMode ? <span style={MUTED}>{t('accountHint')}</span> : (<>
-            {resolvedSource?.fixedBaseUrl === true ? <span style={MUTED}>{t('fixedEndpointHint')}</span> : (
+            {resolvedSource?.fixedBaseUrl === true ? (
+              <span style={MUTED}>{t('fixedEndpointHint', {
+                baseUrl: (row.resolution.mode === null ? undefined : resolvedSource.defaultBaseUrl[row.resolution.mode]) ?? '',
+              })}</span>
+            ) : (
               <div style={ROW}>
                 <span style={MUTED}>{t('baseUrl')}</span>
                 <DraftInput

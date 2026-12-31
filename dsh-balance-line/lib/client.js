@@ -580,6 +580,41 @@ window.__ModuleLoader__.load({
 			if (source === void 0) return void 0;
 			return originOf(source.defaultBaseUrl[mode]);
 		}
+		function pathnameOf(urlString) {
+			if (urlString === void 0) return void 0;
+			try {
+				return new URL(urlString).pathname;
+			} catch {
+				return;
+			}
+		}
+		/**
+		* Volcengine coding-plan variant from inputs identical on Host and Client:
+		* pathname of the provider endpoint (`/api/plan` = Agent Plan, `/api/coding` = Coding Plan)
+		* and provider route id. `endpointHint` carries path on both sides via RPC endpointHints.
+		*/
+		function volcenginePlanVariant(provider, endpointHint) {
+			const path = pathnameOf(endpointHint);
+			if (path !== void 0) {
+				if (path.startsWith("/api/plan")) return "agent";
+				if (path.startsWith("/api/coding")) return "coding";
+			}
+			return /agent[-_]?plan|(?:^|[-_])afp(?:$|[-_])/i.test(provider) ? "agent" : "coding";
+		}
+		/**
+		* Volcengine Auto mode: plan endpoints (`/api/coding` or `/api/plan`) or plan-named
+		* route ids use `coding-plan`; pay-as-you-go (`/api/v3`, plain `volces` routes) keeps
+		* the existing `api` account-balance default.
+		*/
+		function volcengineAutoMode(provider, endpointHint) {
+			const path = pathnameOf(endpointHint);
+			if (path !== void 0) {
+				if (path.startsWith("/api/coding") || path.startsWith("/api/plan")) return "coding-plan";
+				if (path.startsWith("/api/v3")) return "api";
+			}
+			if (/coding|agent[-_]?plan|(?:^|[-_])afp(?:$|[-_])/i.test(provider)) return "coding-plan";
+			return "api";
+		}
 		/** Official default and mirror origins declared for this source+mode in the catalog. */
 		function officialOriginsFor(source, mode) {
 			if (source === void 0) return [];
@@ -600,8 +635,7 @@ window.__ModuleLoader__.load({
 		/**
 		* Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
 		* used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
-		* which is identical on Host and Client (`entry.baseUrl` when pinned, else the
-		* origin-only `endpointHint`), so both sides compute the exact same key.
+		* which is identical on Host and Client (`entry.baseUrl` when set, else origin of `endpointHint`), so both sides compute the exact same key.
 		*/
 		function baseKeyOf(value) {
 			if (value === void 0) return void 0;
@@ -611,26 +645,26 @@ window.__ModuleLoader__.load({
 		/**
 		* Stable target/snapshot key for one account instance.
 		*
-		* An account instance is identified by source + mode + effective request base +
-		* credential-ref identity (explicit ref, owner-declared `apiKeyEnv`, or owning
-		* provider when no ref is declared). Only the unambiguous default — an official
-		* origin with neither an explicit ref nor a non-default `ownerKeyEnv` — keeps the
-		* bare `sourceId:mode` key; everything else gets a deterministic suffix.
+		* An account instance is identified by source + mode + variant + effective request
+		* base + credential-ref identity. Signed AK/SK sources ignore profile `apiKeyEnv`
+		* (`ownerKeyEnv`) because their credentials never come from the inference key env.
 		*/
 		function instanceTargetKey(source, resolution, ownerKeyEnv) {
 			const sourceId = resolution.sourceId;
 			const mode = resolution.mode;
 			const baseKey = `${sourceId}:${mode}`;
 			if (mode === "account") return baseKey;
+			const effectiveOwnerKeyEnv = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0 ? void 0 : ownerKeyEnv;
 			const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode);
 			const officialBases = officialOriginsFor(source, mode).map(baseKeyOf);
 			const onOfficialOrigin = effectiveBase !== void 0 && officialBases.includes(effectiveBase);
 			const hasExplicitRef = resolution.apiKeyRef !== void 0 || resolution.secretKeyRef !== void 0;
 			const defaultRef = source?.credentialRefs[mode]?.[0];
-			if (onOfficialOrigin && !hasExplicitRef && !(ownerKeyEnv !== void 0 && ownerKeyEnv !== defaultRef)) return baseKey;
-			const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : ownerKeyEnv !== void 0 ? `env:${ownerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
+			if (onOfficialOrigin && !hasExplicitRef && !(effectiveOwnerKeyEnv !== void 0 && effectiveOwnerKeyEnv !== defaultRef) && resolution.variant === void 0) return baseKey;
+			const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : effectiveOwnerKeyEnv !== void 0 ? `env:${effectiveOwnerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
 			const parts = [
 				effectiveBase ?? "",
+				resolution.variant ?? "",
 				credentialIdentity,
 				resolution.secretKeyRef ?? "",
 				mode === "admin" ? resolution.userId ?? "" : ""
@@ -638,10 +672,11 @@ window.__ModuleLoader__.load({
 			const serialized = JSON.stringify(parts);
 			return `${baseKey}:${hash32(serialized, 0x811c9dc5)}${hash32(serialized, 0x9e3779b9)}`;
 		}
-		function autoModeFor(source, provider, baseUrl) {
+		function autoModeFor(source, provider, baseUrl, endpointHint) {
 			if (source.id === "deepseek" && provider === "deepseek-account") return "account";
 			if (source.id === "kimi") return kimiMode(provider, baseUrl);
 			if (source.id === "mimo") return mimoMode(provider, baseUrl);
+			if (source.id === "volcengine") return volcengineAutoMode(provider, endpointHint);
 			return source.modes.find((mode) => mode !== "admin");
 		}
 		function withTarget(resolution, source, ownerKeyEnv) {
@@ -758,8 +793,10 @@ window.__ModuleLoader__.load({
 					mode: null,
 					reason: "unsupported"
 				};
+				const variant = sourceId === "volcengine" && entry.mode === "coding-plan" ? { variant: volcenginePlanVariant(input.provider, input.endpointHint) } : {};
 				return withTarget({
 					...base,
+					...variant,
 					sourceId,
 					mode: entry.mode,
 					reason: "configured"
@@ -771,15 +808,17 @@ window.__ModuleLoader__.load({
 				mode: null,
 				reason: "needs-endpoint"
 			};
-			const mode = autoModeFor(source, input.provider, baseUrl);
+			const mode = autoModeFor(source, input.provider, baseUrl, input.endpointHint);
 			if (mode === void 0 || !source.modes.includes(mode)) return {
 				...base,
 				sourceId,
 				mode: null,
 				reason: "unsupported"
 			};
+			const variant = sourceId === "volcengine" && mode === "coding-plan" ? { variant: volcenginePlanVariant(input.provider, input.endpointHint) } : {};
 			return withTarget({
 				...base,
+				...variant,
 				sourceId,
 				mode,
 				reason: "auto"
@@ -1808,7 +1847,7 @@ window.__ModuleLoader__.load({
 								children: t("accountHint")
 							}) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [resolvedSource?.fixedBaseUrl === true ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 								style: MUTED,
-								children: t("fixedEndpointHint")
+								children: t("fixedEndpointHint", { baseUrl: (row.resolution.mode === null ? void 0 : resolvedSource.defaultBaseUrl[row.resolution.mode]) ?? "" })
 							}) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
 								style: ROW,
 								children: [
@@ -2553,7 +2592,7 @@ window.__ModuleLoader__.load({
 			secretKeyRef: "Secret Key 凭据名（可选）",
 			secretKeyRefHint: "留空默认读取 VOLC_SECRET_KEY；须与上方 Access Key 属于同一火山账号。修改凭据名后先保存设置，再填写密钥。",
 			secretKeyMissing: "Secret Key 未配置",
-			fixedEndpointHint: "固定请求官方账单接口 https://billing.volcengineapi.com（不随模型接口地址变化）",
+			fixedEndpointHint: "固定请求官方接口 {baseUrl}（不随模型接口地址变化）",
 			credential: "密钥",
 			accessKeyCredential: "Access Key ID",
 			secretCredential: "Secret Access Key",
@@ -2691,7 +2730,7 @@ window.__ModuleLoader__.load({
 			secretKeyRef: "Secret Key credential name (optional)",
 			secretKeyRefHint: "Defaults to VOLC_SECRET_KEY. Must belong to the same Volcengine account as the Access Key above; save settings after changing ref names.",
 			secretKeyMissing: "Secret Key not configured",
-			fixedEndpointHint: "Always calls official billing https://billing.volcengineapi.com (independent of model endpoint)",
+			fixedEndpointHint: "Always calls official endpoint {baseUrl} (independent of model endpoint)",
 			credential: "API key",
 			accessKeyCredential: "Access Key ID",
 			secretCredential: "Secret Access Key",

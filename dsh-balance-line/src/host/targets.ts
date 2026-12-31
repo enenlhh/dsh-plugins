@@ -25,6 +25,8 @@ export interface UsageTarget {
   preferredRefs?: readonly string[]
   /** Non-secret user ID paired with an Admin credential (New API). */
   userId?: string
+  /** Source sub-variant (e.g. Volcengine coding vs agent plan); part of instance identity. */
+  variant?: string
 }
 
 export function targetKey(sourceId: string, mode: UsageMode): string {
@@ -87,6 +89,7 @@ export function resolveTargets(
       ...(resolution.apiKeyRef === undefined ? {} : { apiKeyRef: resolution.apiKeyRef }),
       ...(resolution.secretKeyRef === undefined ? {} : { secretKeyRef: resolution.secretKeyRef }),
       ...(resolution.userId === undefined ? {} : { userId: resolution.userId }),
+      ...(resolution.variant === undefined ? {} : { variant: resolution.variant }),
     })
   }
 

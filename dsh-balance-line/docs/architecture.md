@@ -19,7 +19,7 @@ flowchart LR
   Model[当前模型] --> UI
 ```
 
-浏览器不导入宿主Adapter，不接收密钥或登录grant。source目录、归一化快照与origin-only端点提示经RPC传输；设置页和状态行共享provider解析。
+浏览器不导入宿主Adapter，不接收密钥或登录grant。source目录、归一化快照与origin+pathname端点提示（剥离userinfo/query/hash）经RPC传输；设置页和状态行共享provider解析。
 
 ## 代码入口
 

@@ -6,7 +6,9 @@
 
 [UsageSource](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/sources/types.ts) 定义 `id`、`modes`、`credentialRefs`、可选 `secretRefs`、`defaultBaseUrl`、可选 `officialOrigins`（额外官方区域 origin，与 `defaultBaseUrl`/`fallbackRequests` 的 origin 取并集进入目录 `officialOrigins`）、`request`、可选 `fallbackRequests`、可选 `fixedBaseUrl`、可选 admin 元数据（`adminEditableBaseUrl` / `adminOfficialOrigins` / `adminRequiresUserId`）及 `parse`。`request` 纯构造 `url`/`headers`，`parse` 纯解析；网络请求由 [read.ts](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/read.ts) 统一执行，单请求默认 15 秒超时。
 
-`RequestInput` 字段除 `mode` / `apiKey` / `secret` / `baseUrl` / `pinnedBaseUrl` / `now` 外，还包括可选 `userId`（非密钥的数字账户用户 ID，配 `admin` 凭据使用）与可选 `requestUrl`（Host 在尝试镜像候选时传入的实际请求 URL；区域镜像币种不同的来源据此判定实际响应站点币种，而非只看初始 `baseUrl`）。
+`UsageRequest` 除 `url`/`headers`/`redirect` 外可选 `method`（`GET`/`POST`，缺省 GET）与 `body`（固定非敏感字符串，如火山套餐的 `{}`），由 `read.ts` 统一携带并强制 `redirect: 'error'`。
+
+`RequestInput` 字段除 `mode` / `apiKey` / `secret` / `baseUrl` / `pinnedBaseUrl` / `now` 外，还包括可选 `userId`（非密钥的数字账户用户 ID，配 `admin` 凭据使用）、可选 `variant`（区分同 source+mode 下的不同产品实例，如火山 `coding`/`agent` 套餐）与可选 `requestUrl`（Host 在尝试镜像候选时传入的实际请求 URL；区域镜像币种不同的来源据此判定实际响应站点币种，而非只看初始 `baseUrl`）。
 
 多请求流程（OpenAI Costs 分页、New API 多步读取）通过 `readUsage` 内的共享截止时间 `fetchPage` 通道执行，复用同一套 `redirect: 'error'`、1 MiB 上限、超时与取消检查；最终仍调用纯解析器合并结果。任一步失败或取消都不会把中间字段拼成伪读数。
 
@@ -28,7 +30,8 @@ New API 两行中的 `{base}` 为实例基础地址（保留子路径前缀如 `
 | DeepSeek 账号 | `deepseekAccount.getBalance(client)`；不构造 HTTP、不读取 API Key | `value` 为充值钱包，`bonusWallets` 为赠送钱包；同币种求和，保留 `toppedUp`/`granted`，优先有余额/CNY |
 | DeepSeek API Key | GET `{base}/user/balance`，Bearer | 多币种 `balance_infos`；优先有余额/CNY，保留赠送/充值拆分；非法 `total` 跳过，无有效行报 `parse` |
 | OpenRouter | GET `https://openrouter.ai/api/v1/credits`（主请求）与 `https://openrouter.ai/api/v1/key`（补充请求），Bearer；宿主只传路由端点的 origin（`https://openrouter.ai`），路径自带 `/api/v1`；显式端点覆盖仍带 `/api` 或 `/api/v1` 时先折回 origin 再拼接，路径前缀镜像保留前缀 | 主请求：账户级 credits 剩余 `total_credits − total_usage`，1 credit = 1 USD，单条 `USD` 余额，无赠送拆分；负余额如实保留（账户为负时 OpenRouter 对请求回 402）；兼容旧拼写 `limit_remaining` 或 `limit − usage`，三者皆缺报 `parse`。补充请求只取 `data.free_model_daily_requests.used/limit`，归一为 `free-day` 窗口（原始 `used`/`limit` 计数 + `usedPercent`，`resetsAt` 为下一个 UTC 0 点）；该响应的其余字段（`creator_user_id`、`workspace_id` 等身份字段）在 Host 侧丢弃，不进入读数或 RPC；补充请求失败或无法解析时仅省略该窗口，主余额读数照常保留 |
-| 火山引擎（Volcengine） | 固定 GET `https://billing.volcengineapi.com/?Action=QueryBalanceAcct&Version=2022-01-01`，火山 V4 HMAC-SHA256 签名（AK 在 `Authorization` `Credential` 中，SK 只参与 HMAC 派生不进 URL）；`fixedBaseUrl: true` | 只返回账户余额：`AvailableBalance` 优先、缺失回退 `CashBalance`；`CashBalance` 与总额不同时给 `toppedUp`；`Currency` 默认 `CNY`；`windows` 为空 |
+| 火山引擎余额（`volcengine: api`） | 固定 GET `https://billing.volcengineapi.com/?Action=QueryBalanceAcct&Version=2022-01-01`，火山 V4 HMAC-SHA256 签名（AK 在 `Authorization` `Credential` 中，SK 只参与 HMAC 派生不进 URL）；`fixedBaseUrl: true` | 账户余额：`AvailableBalance` 优先、缺失回退 `CashBalance`；`CashBalance` 与总额不同时给 `toppedUp`；`Currency` 默认 `CNY` |
+| 火山方舟套餐（`volcengine: coding-plan`） | 固定 `POST https://open.volcengineapi.com/`（query 为排序后的 `Action=GetCodingPlanUsage` 或 `Action=GetAFPUsage`，及 `Version=2024-01-01`），body 固定 `{}`，`content-type: application/json`；V4 签名 service `ark`、region `cn-beijing`、`SignedHeaders=content-type;host;x-content-sha256;x-date`（已过 `volc-sdk-golang` 官方向量校验），`redirect: 'error'` | 按 `variant` 区分（纳入实例键与缓存身份）：`coding`（默认）读 `Result.QuotaUsage[]`（`Level` `session`/`weekly`/`monthly` → `5h`/`7d`/`30d`，`Percent` 为 0..100 **已用** 直接 `clampPercent` 一位小数，`ResetTimestamp` 为秒转 ms；跳过 `daily` 等未知档）；`agent` 读 `Result` 的 `AFPFiveHour`/`AFPWeekly`/`AFPMonthly`（跳过 `AFPDaily`；`Percent` 优先，否则 `Used/(Quota??Total)` 且分母 >0；重置取 `ResetTime` 回退 `ResetTimestamp`，兼容毫秒/秒/ISO 字符串）。检查 `ResponseMetadata.Error`（兼容顶层 `Error`），只带白名单 `Code` 不回显 `Message`；无有效窗口（如未订阅该套餐）抛 `parse` 不伪造 0 |
 | z.ai Coding Plan | `/api/monitor/usage/quota/limit`，Key | 国内/国际端点与错误信封（`msg` 截断至 ≤200 字符）；保留 5h/7d 已用百分比，跳过无效窗口 |
 | z.ai API 余额（`api`） | GET `{origin}/api/biz/account/query-customer-account-report`，Bearer Key；未固定端点支持国内/国际镜像 | `availableBalance` 优先，缺失回退 `balance`；`success: false` 走 `errorEnvelope`（code 1000 归 `auth`）；币种按实际响应 origin（`bigmodel.cn` → CNY，`api.z.ai` → USD）或响应 `data.currency`；自动模式仍默认 `coding-plan` |
 | Kimi Code | GET `https://api.kimi.com/coding/v1/usages`，Bearer；区域镜像 | `usages` 比例池或旧 `usage/limits` 计数；支持 5h/7d/月总/编程月；仅显示实际返回窗口 |
@@ -62,7 +65,7 @@ New API 两行中的 `{base}` 为实例基础地址（保留子路径前缀如 `
 - New API 同理：没有统一域名可匹配，**不会**自动套到未知自定义网关；需要手动选择 `New API` 来源，或路由 id 明确含 `newapi`/`new-api` 时才自动建议。小米 MiMo 因 `fixedBaseUrl` 固定打官方域名，自动识别只认精确路由 id（`mimo`/`xiaomi-mimo`/`xiaomimimo`/`mimo-token-plan`/`xiaomi-mimo-token-plan`）或官方 `*.xiaomimimo.com` 域名（模糊 `mimo-relay` 不自动绑定），手动选择时固定查官方；`token-plan` 官方 origin 选择 `coding-plan`，其余默认 `api`；`zai` 因套餐与按量共用域名，`auto` 保持 `coding-plan`。
 
 **镜像与凭据归属统一边界**：所有声明了区域镜像的非固定源（`zai`、`siliconflow`、`minimax` 套餐、`stepfun`）只在 `baseUrl` 缺失或属于其官方区域 origin 时允许回退另一官方区域镜像；当 `baseUrl` 是非官方自定义 origin（如第三方中转）时，`fallbackRequests` 一律返回空，**绝不把凭据回退发往官方域名**。此外 Host 组装 `preferredRefs` 时按实际请求 origin（`fixedBaseUrl` 源取其默认官方 origin）与 provider 声明 origin 比对（provider 未声明 `baseURL` 时声明 origin 回退为目标 origin，保留其 `apiKeyEnv`），第三方 origin 声明的 `apiKeyEnv` 不会被借去请求固定官方主机，已声明但缺值的 `apiKeyEnv` 也不会退回默认密钥。
-- 火山源不因路由 id 含 `doubao` 自动命中（避免 `doubao-relay` 中转路由显示本机火山官方余额）；官方 `ark.cn-beijing.volces.com` 端点可通过域名提示命中 `volcengine`。手动选择 `volcengine` 来源时，无论模型端点如何都固定查询官方账单地址。
+- 火山源不因路由 id 含 `doubao` 自动命中（避免 `doubao-relay` 中转路由显示本机火山官方余额）；官方 `ark.cn-beijing.volces.com` 端点可通过域名提示命中 `volcengine`。火山 `auto` 模式分流：端点 pathname 以 `/api/coding` 或 `/api/plan` 开头（或路由 id 含 `coding`/`agent-plan`/`afp`）选 `coding-plan`，普通 `/api/v3` 选 `api`；套餐 `variant` 由 pathname（`/api/plan` → `agent`，`/api/coding` → `coding`）或路由 id 决定。由于 `variant` 参与实例键哈希，Coding Plan 与 Agent Plan 各自拥有独立实例 target；签名源（`secretRefs` 非空）忽略 profile `apiKeyEnv` 作为实例区分维度，保持 `volcengine:api` 简洁键。手动选择 `volcengine` 来源时固定查询官方接口。
 
 ## OpenAI Admin 本月消费
 

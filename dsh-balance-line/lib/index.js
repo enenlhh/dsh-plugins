@@ -530,6 +530,41 @@ function originOfDefault(source, mode) {
 	if (source === void 0) return void 0;
 	return originOf$3(source.defaultBaseUrl[mode]);
 }
+function pathnameOf(urlString) {
+	if (urlString === void 0) return void 0;
+	try {
+		return new URL(urlString).pathname;
+	} catch {
+		return;
+	}
+}
+/**
+* Volcengine coding-plan variant from inputs identical on Host and Client:
+* pathname of the provider endpoint (`/api/plan` = Agent Plan, `/api/coding` = Coding Plan)
+* and provider route id. `endpointHint` carries path on both sides via RPC endpointHints.
+*/
+function volcenginePlanVariant(provider, endpointHint) {
+	const path = pathnameOf(endpointHint);
+	if (path !== void 0) {
+		if (path.startsWith("/api/plan")) return "agent";
+		if (path.startsWith("/api/coding")) return "coding";
+	}
+	return /agent[-_]?plan|(?:^|[-_])afp(?:$|[-_])/i.test(provider) ? "agent" : "coding";
+}
+/**
+* Volcengine Auto mode: plan endpoints (`/api/coding` or `/api/plan`) or plan-named
+* route ids use `coding-plan`; pay-as-you-go (`/api/v3`, plain `volces` routes) keeps
+* the existing `api` account-balance default.
+*/
+function volcengineAutoMode(provider, endpointHint) {
+	const path = pathnameOf(endpointHint);
+	if (path !== void 0) {
+		if (path.startsWith("/api/coding") || path.startsWith("/api/plan")) return "coding-plan";
+		if (path.startsWith("/api/v3")) return "api";
+	}
+	if (/coding|agent[-_]?plan|(?:^|[-_])afp(?:$|[-_])/i.test(provider)) return "coding-plan";
+	return "api";
+}
 /** Official default and mirror origins declared for this source+mode in the catalog. */
 function officialOriginsFor(source, mode) {
 	if (source === void 0) return [];
@@ -550,8 +585,7 @@ function hash32(text, seed) {
 /**
 * Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
 * used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
-* which is identical on Host and Client (`entry.baseUrl` when pinned, else the
-* origin-only `endpointHint`), so both sides compute the exact same key.
+* which is identical on Host and Client (`entry.baseUrl` when set, else origin of `endpointHint`), so both sides compute the exact same key.
 */
 function baseKeyOf(value) {
 	if (value === void 0) return void 0;
@@ -561,26 +595,26 @@ function baseKeyOf(value) {
 /**
 * Stable target/snapshot key for one account instance.
 *
-* An account instance is identified by source + mode + effective request base +
-* credential-ref identity (explicit ref, owner-declared `apiKeyEnv`, or owning
-* provider when no ref is declared). Only the unambiguous default — an official
-* origin with neither an explicit ref nor a non-default `ownerKeyEnv` — keeps the
-* bare `sourceId:mode` key; everything else gets a deterministic suffix.
+* An account instance is identified by source + mode + variant + effective request
+* base + credential-ref identity. Signed AK/SK sources ignore profile `apiKeyEnv`
+* (`ownerKeyEnv`) because their credentials never come from the inference key env.
 */
 function instanceTargetKey(source, resolution, ownerKeyEnv) {
 	const sourceId = resolution.sourceId;
 	const mode = resolution.mode;
 	const baseKey = `${sourceId}:${mode}`;
 	if (mode === "account") return baseKey;
+	const effectiveOwnerKeyEnv = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0 ? void 0 : ownerKeyEnv;
 	const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode);
 	const officialBases = officialOriginsFor(source, mode).map(baseKeyOf);
 	const onOfficialOrigin = effectiveBase !== void 0 && officialBases.includes(effectiveBase);
 	const hasExplicitRef = resolution.apiKeyRef !== void 0 || resolution.secretKeyRef !== void 0;
 	const defaultRef = source?.credentialRefs[mode]?.[0];
-	if (onOfficialOrigin && !hasExplicitRef && !(ownerKeyEnv !== void 0 && ownerKeyEnv !== defaultRef)) return baseKey;
-	const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : ownerKeyEnv !== void 0 ? `env:${ownerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
+	if (onOfficialOrigin && !hasExplicitRef && !(effectiveOwnerKeyEnv !== void 0 && effectiveOwnerKeyEnv !== defaultRef) && resolution.variant === void 0) return baseKey;
+	const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : effectiveOwnerKeyEnv !== void 0 ? `env:${effectiveOwnerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
 	const parts = [
 		effectiveBase ?? "",
+		resolution.variant ?? "",
 		credentialIdentity,
 		resolution.secretKeyRef ?? "",
 		mode === "admin" ? resolution.userId ?? "" : ""
@@ -588,10 +622,11 @@ function instanceTargetKey(source, resolution, ownerKeyEnv) {
 	const serialized = JSON.stringify(parts);
 	return `${baseKey}:${hash32(serialized, 0x811c9dc5)}${hash32(serialized, 0x9e3779b9)}`;
 }
-function autoModeFor(source, provider, baseUrl) {
+function autoModeFor(source, provider, baseUrl, endpointHint) {
 	if (source.id === "deepseek" && provider === "deepseek-account") return "account";
 	if (source.id === "kimi") return kimiMode(provider, baseUrl);
 	if (source.id === "mimo") return mimoMode(provider, baseUrl);
+	if (source.id === "volcengine") return volcengineAutoMode(provider, endpointHint);
 	return source.modes.find((mode) => mode !== "admin");
 }
 function withTarget(resolution, source, ownerKeyEnv) {
@@ -708,8 +743,10 @@ function resolveProvider(input) {
 			mode: null,
 			reason: "unsupported"
 		};
+		const variant = sourceId === "volcengine" && entry.mode === "coding-plan" ? { variant: volcenginePlanVariant(input.provider, input.endpointHint) } : {};
 		return withTarget({
 			...base,
+			...variant,
 			sourceId,
 			mode: entry.mode,
 			reason: "configured"
@@ -721,15 +758,17 @@ function resolveProvider(input) {
 		mode: null,
 		reason: "needs-endpoint"
 	};
-	const mode = autoModeFor(source, input.provider, baseUrl);
+	const mode = autoModeFor(source, input.provider, baseUrl, input.endpointHint);
 	if (mode === void 0 || !source.modes.includes(mode)) return {
 		...base,
 		sourceId,
 		mode: null,
 		reason: "unsupported"
 	};
+	const variant = sourceId === "volcengine" && mode === "coding-plan" ? { variant: volcenginePlanVariant(input.provider, input.endpointHint) } : {};
 	return withTarget({
 		...base,
+		...variant,
 		sourceId,
 		mode,
 		reason: "auto"
@@ -2144,36 +2183,51 @@ const sub2api = {
 };
 // src/host/sources/volcengine.ts
 /**
-* Volcengine (火山引擎) account balance, read from the Billing OpenAPI.
+* Volcengine (火山引擎) account balance and Ark plan quota windows.
 *
-* This vendor is the odd one out among our sources: it authenticates with a
-* signed **Access Key / Secret Key pair**, not a bearer token, because its
-* OpenAPI predates the token convention the model vendors use. The pair is
-* declared as `credentialRefs` + `secretRefs` so the generic credential
-* pipeline resolves both halves.
+* Authentication uses a signed **Access Key / Secret Key pair** (console IAM keys),
+* never the Ark inference key (`VOLCES_API_KEY`), for both modes:
 *
-* The API key that Ark inference uses (`VOLCES_API_KEY`) cannot read a balance —
-* it is scoped to model calls. A balance read needs the AK/SK from the console's
-* 「访问控制 → 密钥管理」.
+* - `api` (balance): signed GET on the Billing OpenAPI
+*     `https://billing.volcengineapi.com/?Action=QueryBalanceAcct&Version=2022-01-01`
+*   (`Result.{AvailableBalance, CashBalance, ...}`; signing omits `content-type` as
+*   a GET has no body).
+* - `coding-plan` (Coding Plan or Agent Plan quota windows): signed POST on the
+*   control-plane OpenAPI gateway `https://open.volcengineapi.com` (never a relay
+*   or model endpoint), service `ark`, body `'{}'`, `content-type: application/json`:
+*     - `variant: 'coding'` (default) → `Action=GetCodingPlanUsage`, reading
+*       `Result.QuotaUsage[]` (`Level` session/weekly/monthly, `Percent` is **used**
+*       percent 0..100, `ResetTimestamp` is Unix **seconds**).
+*     - `variant: 'agent'` → `Action=GetAFPUsage`, reading `Result` buckets
+*       `AFPFiveHour` / `AFPWeekly` / `AFPMonthly` (`AFPDaily` is not an Ark console
+*       window and is skipped). Both `{Quota, Used, ResetTime(ms)}` and
+*       `{Percent, ResetTimestamp}` / `{Used, Total}` shapes are accepted.
 *
-* Signing is Volcengine's V4 (an AWS-SigV4-shaped scheme), verified against the
-* documented request shape for `QueryBalanceAcct`:
-*
-*   GET https://billing.volcengineapi.com/?Action=QueryBalanceAcct&Version=2022-01-01
-*   -> Result.{AvailableBalance, CashBalance, ArrearsBalance, FreezeAmount, Currency}
-*
-* Two details are easy to get wrong and both are load-bearing: the signed header
-* set for a GET omits `content-type` (there is no body), and the canonical query
-* must be sorted by key and RFC 3986 encoded — the exact string used for signing
-* is the one sent on the wire.
+* V4 signing rules verified against `volc-sdk-golang` (`base.GetSignRequest`)
+* known-answer vectors (see tests/sources/volcengine.test.ts):
+*   - canonical headers & SignedHeaders sorted: `content-type;host;x-content-sha256;x-date`
+*   - algorithm `HMAC-SHA256` (no AWS4 prefix), scope ending `/request`, SK used bare
+*   - canonical query sorted by key and RFC 3986 percent-encoded; query and URL match
 */
 const HOST = "billing.volcengineapi.com";
 const SERVICE = "billing";
 const REGION = "cn-north-1";
 const VERSION = "2022-01-01";
 const ACTION = "QueryBalanceAcct";
-/** A GET carries no body, so `content-type` is not part of the signature. */
 const SIGNED_HEADERS = "host;x-content-sha256;x-date";
+const PLAN_HOST = "open.volcengineapi.com";
+const PLAN_SERVICE = "ark";
+const PLAN_VERSION = "2024-01-01";
+/** Ark Coding Plan and Agent Plan control-plane default region. */
+const PLAN_REGION = "cn-beijing";
+const PLAN_CONTENT_TYPE = "application/json";
+const PLAN_BODY = "{}";
+const PLAN_SIGNED_HEADERS = "content-type;host;x-content-sha256;x-date";
+const PLAN_WINDOW_RANK = {
+	"5h": 0,
+	"7d": 1,
+	"30d": 2
+};
 function hmacSha256(key, data) {
 	return createHmac("sha256", key).update(data, "utf8").digest();
 }
@@ -2190,6 +2244,9 @@ function uriEncode(input) {
 function xDateOf(now) {
 	return `${new Date(now).toISOString().replace(/[:-]/g, "").slice(0, 15)}Z`;
 }
+function canonicalQuery(params) {
+	return [...params].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, value]) => `${uriEncode(key)}=${uriEncode(value)}`).join("&");
+}
 /**
 * Build the signed GET for `QueryBalanceAcct`.
 *
@@ -2200,7 +2257,7 @@ function signBalanceRequest(accessKey, secretKey, now) {
 	const xDate = xDateOf(now);
 	const shortDate = xDate.slice(0, 8);
 	const payloadHash = sha256Hex("");
-	const query = [["Action", ACTION], ["Version", VERSION]].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, value]) => `${uriEncode(key)}=${uriEncode(value)}`).join("&");
+	const query = canonicalQuery([["Action", ACTION], ["Version", VERSION]]);
 	const canonicalRequest = [
 		"GET",
 		"/",
@@ -2227,25 +2284,166 @@ function signBalanceRequest(accessKey, secretKey, now) {
 		}
 	};
 }
+/**
+* Build the signed POST for Ark plan quota (`GetCodingPlanUsage` or `GetAFPUsage`)
+* on the fixed control-plane host `open.volcengineapi.com`.
+*/
+function signPlanRequest(accessKey, secretKey, region, action, now) {
+	const xDate = xDateOf(now);
+	const shortDate = xDate.slice(0, 8);
+	const payloadHash = sha256Hex(PLAN_BODY);
+	const query = canonicalQuery([["Action", action], ["Version", PLAN_VERSION]]);
+	const canonicalRequest = [
+		"POST",
+		"/",
+		query,
+		`content-type:${PLAN_CONTENT_TYPE}\nhost:${PLAN_HOST}\nx-content-sha256:${payloadHash}\nx-date:${xDate}\n`,
+		PLAN_SIGNED_HEADERS,
+		payloadHash
+	].join("\n");
+	const credentialScope = `${shortDate}/${region}/${PLAN_SERVICE}/request`;
+	const stringToSign = [
+		"HMAC-SHA256",
+		xDate,
+		credentialScope,
+		sha256Hex(canonicalRequest)
+	].join("\n");
+	const signature = hmacSha256(hmacSha256(hmacSha256(hmacSha256(hmacSha256(Buffer.from(secretKey, "utf8"), shortDate), region), PLAN_SERVICE), "request"), stringToSign).toString("hex");
+	return {
+		url: `https://${PLAN_HOST}/?${query}`,
+		body: PLAN_BODY,
+		headers: {
+			host: PLAN_HOST,
+			"content-type": PLAN_CONTENT_TYPE,
+			"x-date": xDate,
+			"x-content-sha256": payloadHash,
+			accept: "application/json",
+			authorization: `HMAC-SHA256 Credential=${accessKey}/${credentialScope}, SignedHeaders=${PLAN_SIGNED_HEADERS}, Signature=${signature}`
+		}
+	};
+}
 function asRecord$2(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
 /** Error codes that mean "this AK/SK pair is wrong", not "the endpoint failed". */
-const AUTH_CODES = /auth|signature|accessdenied|forbidden|credential|accesskey/i;
+const AUTH_CODES = /auth|signature|accessdenied|forbidden|credential|accesskey|unauthorized|denied/i;
+/** Throws on a Volcengine OpenAPI error envelope without ever echoing server `Message`. */
+function throwOnEnvelopeError(root, includeTopLevelError) {
+	const envelope = asRecord$2(asRecord$2(root.ResponseMetadata)?.Error) ?? (includeTopLevelError ? asRecord$2(root.Error) : void 0);
+	if (envelope === void 0) return;
+	const rawCode = envelope.Code;
+	if (typeof rawCode === "string" && rawCode.trim() !== "") {
+		const code = /^[A-Za-z0-9._-]{1,64}$/.test(rawCode.trim()) ? rawCode.trim() : "Error";
+		throw new SourceError(AUTH_CODES.test(code) ? "auth" : "http", `volcengine ${code}`);
+	}
+}
+function parseBalance$1(payload) {
+	const root = asRecord$2(payload);
+	if (root === void 0) throw new SourceError("parse", "volcengine balance response is not a JSON object");
+	throwOnEnvelopeError(root, false);
+	const result = asRecord$2(root.Result) ?? root;
+	const available = toFiniteNumber(result.AvailableBalance);
+	const cash = toFiniteNumber(result.CashBalance);
+	const amount = available ?? cash;
+	if (amount === void 0) throw new SourceError("parse", "volcengine balance response contains no Result.AvailableBalance");
+	const balance = {
+		amount,
+		currency: typeof result.Currency === "string" && result.Currency.trim() !== "" ? result.Currency.trim() : "CNY"
+	};
+	if (cash !== void 0 && cash !== amount) balance.toppedUp = cash;
+	return {
+		balances: [balance],
+		windows: []
+	};
+}
+function sortedWindows(found) {
+	return [...found.values()].sort((a, b) => (PLAN_WINDOW_RANK[a.id] ?? 99) - (PLAN_WINDOW_RANK[b.id] ?? 99));
+}
+/** Coding Plan `Level` names -> our canonical window ids (`daily` and unknown levels are skipped). */
+function codingLevelId(level) {
+	if (typeof level !== "string") return void 0;
+	const key = level.trim().toLowerCase();
+	if (key === "session" || key === "5h") return "5h";
+	if (key === "weekly") return "7d";
+	if (key === "monthly" || key === "month") return "30d";
+}
+function parseCodingPlanWindows(result) {
+	const items = Array.isArray(result.QuotaUsage) ? result.QuotaUsage : [];
+	const found = /* @__PURE__ */ new Map();
+	for (const raw of items) {
+		const item = asRecord$2(raw);
+		if (item === void 0) continue;
+		const id = codingLevelId(item.Level);
+		if (id === void 0 || found.has(id)) continue;
+		const percent = toFiniteNumber(item.Percent);
+		if (percent === void 0 || percent < 0) continue;
+		const resetsAt = normalizeResetAt(item.ResetTimestamp);
+		found.set(id, {
+			id,
+			usedPercent: clampPercent(percent),
+			...resetsAt === void 0 ? {} : { resetsAt }
+		});
+	}
+	return sortedWindows(found);
+}
+function parseAgentBucket(value) {
+	const bucket = asRecord$2(value);
+	if (bucket === void 0) return void 0;
+	let usedPercent;
+	const percent = toFiniteNumber(bucket.Percent);
+	if (percent !== void 0 && percent >= 0) usedPercent = clampPercent(percent);
+	else {
+		const used = toFiniteNumber(bucket.Used);
+		const limit = toFiniteNumber(bucket.Quota) ?? toFiniteNumber(bucket.Total);
+		if (used === void 0 || limit === void 0 || limit <= 0) return void 0;
+		usedPercent = clampPercent(used / limit * 100);
+	}
+	const resetsAt = normalizeResetAt(bucket.ResetTime) ?? normalizeResetAt(bucket.ResetTimestamp);
+	return {
+		usedPercent,
+		...resetsAt === void 0 ? {} : { resetsAt }
+	};
+}
+function parseAgentPlanWindows(result) {
+	const found = /* @__PURE__ */ new Map();
+	for (const [field, id] of [
+		["AFPFiveHour", "5h"],
+		["AFPWeekly", "7d"],
+		["AFPMonthly", "30d"]
+	]) {
+		const window = parseAgentBucket(result[field]);
+		if (window !== void 0) found.set(id, {
+			id,
+			...window
+		});
+	}
+	return sortedWindows(found);
+}
 const volcengine = {
 	id: "volcengine",
 	displayName: "Volcengine 火山引擎",
-	modes: ["api"],
-	/** The Access Key is the primary half; the Secret Key arrives via `secretRefs`. */
+	modes: ["api", "coding-plan"],
+	/** The Access Key is the primary half; the Secret Key arrives via `secretRefs` in both modes. */
 	credentialRefs: () => ["VOLC_ACCESS_KEY"],
 	secretRefs: () => ["VOLC_SECRET_KEY"],
-	defaultBaseUrl: () => `https://${HOST}`,
-	/** Signing is bound to the official billing host; user `baseUrl` is ignored. */
+	defaultBaseUrl: (mode) => mode === "coding-plan" ? `https://${PLAN_HOST}` : `https://${HOST}`,
+	/** Signing is bound to fixed official endpoints; provider/model baseUrl is never a request target. */
 	fixedBaseUrl: true,
 	request(input) {
 		const accessKey = input.apiKey.trim();
 		const secretKey = (input.secret ?? "").trim();
 		if (accessKey === "" || secretKey === "") throw new SourceError("config", "volcengine needs an Access Key and Secret Key pair (VOLC_ACCESS_KEY / VOLC_SECRET_KEY)");
+		if (input.mode === "coding-plan") {
+			const action = input.variant === "agent" ? "GetAFPUsage" : "GetCodingPlanUsage";
+			const signed = signPlanRequest(accessKey, secretKey, PLAN_REGION, action, input.now ?? Date.now());
+			return {
+				url: signed.url,
+				method: "POST",
+				body: signed.body,
+				headers: signed.headers,
+				redirect: "error"
+			};
+		}
 		const signed = signBalanceRequest(accessKey, secretKey, input.now ?? Date.now());
 		return {
 			url: `https://${HOST}/?${signed.query}`,
@@ -2253,28 +2451,17 @@ const volcengine = {
 			redirect: "error"
 		};
 	},
-	parse(payload, _mode) {
+	parse(payload, mode, input) {
+		if (mode !== "coding-plan") return parseBalance$1(payload);
 		const root = asRecord$2(payload);
-		if (root === void 0) throw new SourceError("parse", "volcengine balance response is not a JSON object");
-		const envelope = asRecord$2(asRecord$2(root.ResponseMetadata)?.Error);
-		const rawCode = envelope?.Code;
-		if (envelope !== void 0 && typeof rawCode === "string" && rawCode.trim() !== "") {
-			const code = /^[A-Za-z0-9._-]{1,64}$/.test(rawCode.trim()) ? rawCode.trim() : "Error";
-			throw new SourceError(AUTH_CODES.test(code) ? "auth" : "http", `volcengine ${code}`);
-		}
+		if (root === void 0) throw new SourceError("parse", "volcengine plan response is not a JSON object");
+		throwOnEnvelopeError(root, true);
 		const result = asRecord$2(root.Result) ?? root;
-		const available = toFiniteNumber(result.AvailableBalance);
-		const cash = toFiniteNumber(result.CashBalance);
-		const amount = available ?? cash;
-		if (amount === void 0) throw new SourceError("parse", "volcengine balance response contains no Result.AvailableBalance");
-		const balance = {
-			amount,
-			currency: typeof result.Currency === "string" && result.Currency.trim() !== "" ? result.Currency.trim() : "CNY"
-		};
-		if (cash !== void 0 && cash !== amount) balance.toppedUp = cash;
+		const windows = input?.variant === "agent" ? parseAgentPlanWindows(result) : parseCodingPlanWindows(result);
+		if (windows.length === 0) throw new SourceError("parse", input?.variant === "agent" ? "volcengine Agent Plan response has no usable quota windows (account may not subscribe)" : "volcengine Coding Plan response has no usable quota windows (account may not subscribe)");
 		return {
-			balances: [balance],
-			windows: []
+			balances: [],
+			windows
 		};
 	}
 };
@@ -2871,7 +3058,8 @@ async function readUsage(input, deps) {
 		...input.secret === void 0 ? {} : { secret: input.secret },
 		...input.baseUrl === void 0 ? {} : { baseUrl: input.baseUrl },
 		...input.pinnedBaseUrl === true ? { pinnedBaseUrl: true } : {},
-		...input.userId === void 0 ? {} : { userId: input.userId }
+		...input.userId === void 0 ? {} : { userId: input.userId },
+		...input.variant === void 0 ? {} : { variant: input.variant }
 	};
 	if (input.source.id === "openai" && input.mode === "admin" || input.source.id === "newapi") {
 		const timeoutMs = deps.timeoutMs ?? 15e3;
@@ -2962,6 +3150,8 @@ async function fetchPayload(request, deps) {
 		try {
 			response = await deps.fetch(request.url, {
 				headers: request.headers,
+				...request.method === void 0 ? {} : { method: request.method },
+				...request.body === void 0 ? {} : { body: request.body },
 				...signal === void 0 ? {} : { signal },
 				redirect: "error"
 			});
@@ -3003,7 +3193,8 @@ function createTargetReader(deps) {
 		...credentials.secret === void 0 ? {} : { secret: credentials.secret.value },
 		...credentials.baseUrl === void 0 ? {} : { baseUrl: credentials.baseUrl },
 		...credentials.baseUrlPinned === true ? { pinnedBaseUrl: true } : {},
-		...target.userId === void 0 ? {} : { userId: target.userId }
+		...target.userId === void 0 ? {} : { userId: target.userId },
+		...target.variant === void 0 ? {} : { variant: target.variant }
 	}, signal === void 0 ? deps : {
 		...deps,
 		signal
@@ -3029,6 +3220,7 @@ function targetSignature(target, now) {
 		target.sourceId,
 		target.provider,
 		target.mode,
+		target.variant,
 		target.baseUrl,
 		target.baseUrlPinned === true,
 		target.apiKeyRef,
@@ -3176,7 +3368,8 @@ var BalanceLineStore = class {
 			credential?.identity,
 			credential?.secret?.ref,
 			credential?.secret?.value,
-			target.userId
+			target.userId,
+			target.variant
 		])).digest("hex");
 		if ((this.generations.get(key) ?? 0) !== generationAtLookup && this.identities.get(key) !== identity) return this.refresh(key, options);
 		if (this.identities.get(key) !== identity) {
@@ -3417,7 +3610,8 @@ function resolveTargets(rawConfig, options = {}) {
 			...source.fixedBaseUrl !== true && resolution.baseUrlPinned === true ? { baseUrlPinned: true } : {},
 			...resolution.apiKeyRef === void 0 ? {} : { apiKeyRef: resolution.apiKeyRef },
 			...resolution.secretKeyRef === void 0 ? {} : { secretKeyRef: resolution.secretKeyRef },
-			...resolution.userId === void 0 ? {} : { userId: resolution.userId }
+			...resolution.userId === void 0 ? {} : { userId: resolution.userId },
+			...resolution.variant === void 0 ? {} : { variant: resolution.variant }
 		});
 	};
 	/**
@@ -3676,8 +3870,13 @@ function createBalanceLine(ctx, deps = {}) {
 		targets,
 		catalog: () => catalog,
 		endpointHints: () => Object.fromEntries(Object.entries(providerFacts().hints).flatMap(([provider, endpoint]) => {
-			const origin = originOf$3(endpoint);
-			return origin === void 0 ? [] : [[provider, origin]];
+			try {
+				const url = new URL(endpoint);
+				if (url.protocol !== "https:" && url.protocol !== "http:") return [];
+				return [[provider, `${url.origin}${url.pathname}`]];
+			} catch {
+				return [];
+			}
 		})),
 		keyEnvs: () => providerFacts().keyEnvs,
 		describe: async (target) => {

@@ -44,7 +44,7 @@ export interface CredentialDescription {
 export interface BalanceLineView {
   sources: SourceCatalog
   snapshots: Record<string, UsageSnapshot>
-  /** Scheme and host only; never URL credentials, query parameters or keys. */
+  /** Scheme, host and path only; never userinfo, query parameters, fragment or keys. */
   endpointHints?: Record<string, string>
   /** Provider-declared credential ref names (e.g. `apiKeyEnv`), never secret values. */
   keyEnvs?: Record<string, string>

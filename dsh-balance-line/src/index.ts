@@ -324,8 +324,15 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
     catalog: () => catalog,
     endpointHints: () => Object.fromEntries(
       Object.entries(providerFacts().hints).flatMap(([provider, endpoint]) => {
-        const origin = originOf(endpoint)
-        return origin === undefined ? [] : [[provider, origin]]
+        // Scheme + host + pathname only: drops userinfo, query and fragment while
+        // letting Client resolve path-scoped plans (e.g. Volcengine /api/coding) like Host.
+        try {
+          const url = new URL(endpoint)
+          if (url.protocol !== 'https:' && url.protocol !== 'http:') return []
+          return [[provider, `${url.origin}${url.pathname}`]]
+        } catch {
+          return []
+        }
       }),
     ),
     keyEnvs: () => providerFacts().keyEnvs,

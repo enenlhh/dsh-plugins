@@ -472,7 +472,7 @@ test('Volcengine exposes both halves of the AK/SK pair, not just the Access Key'
   assert.match(html, /not an Ark model-inference API key/)
   assert.ok(html.includes('Secret Key credential name (optional)'))
   assert.match(html, /Secret Key not configured/)
-  assert.match(html, /Always calls official billing/)
+  assert.match(html, /Always calls official endpoint https:\/\/billing\.volcengineapi\.com/)
   assert.doesNotMatch(html, /aria-label="Endpoint"/, 'fixed-endpoint signing source must not show an editable Endpoint field')
 })
 

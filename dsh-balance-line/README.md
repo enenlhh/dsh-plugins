@@ -122,16 +122,16 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 
 火山余额接口鉴权与其他厂商不同：它要求**签名用的 Access Key / Secret Key（AK/SK）对**，而不是推理 API Key。
 
-1. **获取密钥**：到火山引擎控制台 **「访问控制 → 密钥管理」** 创建 Access Key ID 和 Secret Access Key。**不能用方舟推理 Key `VOLCES_API_KEY`**——它只能调模型，查不了余额，插件也不会读取它。
-2. **最小权限建议**：建议创建专用子用户并生成 AK/SK，只授予**账单只读权限**（如 `BillingReadOnlyAccess`），不要使用主账号的全权限 AK/SK。
+1. **获取密钥**：到火山引擎控制台 **「访问控制 → 密钥管理」** 创建 Access Key ID 和 Secret Access Key。**不能用方舟推理 Key `VOLCES_API_KEY`**——它只能调模型，查不了余额或套餐，插件也不会读取它。
+2. **权限要求**：查账户余额需账单只读权限（如 `BillingReadOnlyAccess`）；查方舟套餐额度还需该 AK/SK 具备火山方舟 OpenAPI（套餐用量查询）的访问权限（建议子账号最小授权，具体权限范围实测见待办清单）。
 3. **两把必须同账号**：Access Key 与 Secret Key 必须属于同一个火山账号，否则签名鉴权会失败。
 4. **填写方式**：
    - **界面方式**：在路由（如 `volces`）行展开“高级”，默认来源会自动识别为 `Volcengine 火山引擎`（也可在“数据源”手动指定）。分别在 `Access Key ID` 和 `Secret Access Key` 输入框粘贴并点“立即保存密钥”，默认写入凭据名 `VOLC_ACCESS_KEY` 与 `VOLC_SECRET_KEY`。
    - **环境变量方式**：也可让宿主进程直接持有环境变量 `VOLC_ACCESS_KEY` 和 `VOLC_SECRET_KEY`（平台凭据服务正常应答时以平台凭据库优先）。
    - **自定义凭据名覆盖**：高级区 AK 对应“凭据名”（`apiKeyRef`，默认 `VOLC_ACCESS_KEY`），SK 对应“Secret Key 凭据名”（`secretKeyRef`，默认 `VOLC_SECRET_KEY`），两者都可改成自定义凭据引用名。**修改任一凭据名后先点“保存设置”，再往对应的凭据输入框粘贴密钥**。改 AK 凭据名时如需换成另一对密钥，请同步检查 SK 凭据名，保证二者同属一个账号。
-5. **固定官方端点**：火山余额固定请求 `https://billing.volcengineapi.com`（`Action=QueryBalanceAcct`，`Version=2022-01-01`），因此设置页对火山源**不显示接口地址编辑框**；修改模型端点也不会清空火山余额缓存。
-6. **自动识别规则**：只有精确路由 id `volces` / `volcengine`（忽略大小写），或端点主机属于官方火山域名 `*.volces.com` / `*.volcengineapi.com`（如 `ark.cn-beijing.volces.com`）时才自动识别为火山余额。名为 `doubao-relay` 等但指向第三方中转地址的路由**不会**自动绑定你本机的火山官方账户余额。
-7. **数据范围与验证状态**：只查询账户余额（不做方舟 Coding Plan / Agent Plan 套餐窗口）。签名实现通过固定已知签名值测试与假 fetch 流程测试；真实账户余额可在设置页点“立即刷新”现场确认。余额接口请求拒绝 HTTP 重定向（`redirect: 'error'`），错误详情只包含白名单错误码，不回显服务端 `Message` 或密钥片段。
+5. **固定官方端点**：余额固定请求 `https://billing.volcengineapi.com`（`Action=QueryBalanceAcct`）；套餐固定请求控制面 `https://open.volcengineapi.com`（Coding Plan 用 `GetCodingPlanUsage`，Agent Plan 用 `GetAFPUsage`），均用 AK/SK 做 V4 签名、POST 请求体固定 `{}`、`redirect: 'error'`。设置页对火山源**不显示接口地址编辑框**，只展示当前模式实际请求的官方固定地址。
+6. **自动识别规则**：识别为火山来源仍只认精确路由 id `volces` / `volcengine`（忽略大小写）或官方火山域名 `*.volces.com` / `*.volcengineapi.com`；`doubao-relay` 等第三方中转名**不会**自动绑定火山官方账户。识别为火山源后，`auto` 模式按端点路径分流：含 `/api/coding` 或 `/api/plan` 查对应套餐额度，普通 `/api/v3` 查账户余额；路由 id 明确含 `coding` / `agent-plan` 时也自动选套餐。
+7. **套餐口径与验证状态**：手动选择「Coding Plan」模式时，默认查 Coding Plan（`session`/`weekly`/`monthly` 窗口）；端点路径含 `/api/plan` 或路由 id 含 `agent-plan`/`afp` 时查 Agent Plan（取 5h / 周 / 月三档，跳过日档与配额为 0 的档）。百分比均为**已用 %**；账号未订阅所选套餐导致返回无窗口时显示失败而不伪造零读数。套餐控制面请求按 `cn-beijing` 区域签名。余额与套餐请求均拒绝重定向（`redirect: 'error'`），错误详情只含白名单错误码，不回显 `Message` 或密钥片段；套餐 POST 签名已通过官方 `volc-sdk-golang` 已知测试向量逐字节比对，真实账号套餐窗口与权限/多区域表现见待办清单。
 
 ## 刷新与凭据存储
 

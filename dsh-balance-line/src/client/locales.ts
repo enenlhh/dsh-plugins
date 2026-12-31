@@ -91,7 +91,7 @@ export const zh = {
   secretKeyRef: 'Secret Key 凭据名（可选）',
   secretKeyRefHint: '留空默认读取 VOLC_SECRET_KEY；须与上方 Access Key 属于同一火山账号。修改凭据名后先保存设置，再填写密钥。',
   secretKeyMissing: 'Secret Key 未配置',
-  fixedEndpointHint: '固定请求官方账单接口 https://billing.volcengineapi.com（不随模型接口地址变化）',
+  fixedEndpointHint: '固定请求官方接口 {baseUrl}（不随模型接口地址变化）',
 
   credential: '密钥',
   accessKeyCredential: 'Access Key ID',
@@ -240,7 +240,7 @@ export const en: Record<BalanceLineKey, string> = {
   secretKeyRef: 'Secret Key credential name (optional)',
   secretKeyRefHint: 'Defaults to VOLC_SECRET_KEY. Must belong to the same Volcengine account as the Access Key above; save settings after changing ref names.',
   secretKeyMissing: 'Secret Key not configured',
-  fixedEndpointHint: 'Always calls official billing https://billing.volcengineapi.com (independent of model endpoint)',
+  fixedEndpointHint: 'Always calls official endpoint {baseUrl} (independent of model endpoint)',
 
   credential: 'API key',
   accessKeyCredential: 'Access Key ID',

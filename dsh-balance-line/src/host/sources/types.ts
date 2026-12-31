@@ -20,6 +20,10 @@ export class SourceError extends Error {
 export interface UsageRequest {
   url: string
   headers: Record<string, string>
+  /** HTTP method; omitted means GET (existing sources unchanged). */
+  method?: 'GET' | 'POST'
+  /** Fixed non-secret request body for POST endpoints (never carries key material). */
+  body?: string
   /** Sensitive organization credentials must never follow a redirect. */
   redirect?: 'error'
 }
@@ -41,6 +45,8 @@ export interface RequestInput {
   now?: number
   /** Non-secret account user ID paired with an admin credential (e.g. New API user ID). */
   userId?: string
+  /** Optional source sub-variant (e.g. Volcengine `'coding'` vs `'agent'` plan). */
+  variant?: string
   /** URL of the concrete request whose payload is being parsed (set by the host when mirrors are tried). */
   requestUrl?: string
 }

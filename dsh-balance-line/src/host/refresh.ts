@@ -66,7 +66,7 @@ function toSnapshotError(error: unknown, secrets?: readonly (string | undefined)
 
 function targetSignature(target: UsageTarget | undefined, now: number): string {
   return JSON.stringify(target === undefined ? null : [
-    target.key, target.sourceId, target.provider, target.mode, target.baseUrl, target.baseUrlPinned === true, target.apiKeyRef, target.secretKeyRef, target.preferredRefs, target.userId,
+    target.key, target.sourceId, target.provider, target.mode, target.variant, target.baseUrl, target.baseUrlPinned === true, target.apiKeyRef, target.secretKeyRef, target.preferredRefs, target.userId,
     // Only OpenAI monthly spend resets its identity at UTC month boundaries;
     // wallet balances (MiniMax/New API admin) must keep their last good value.
     target.sourceId === 'openai' && target.mode === 'admin' ? utcMonthStart(now) : undefined,
@@ -214,6 +214,7 @@ export class BalanceLineStore {
       credential?.ref ?? target.apiKeyRef, credential?.apiKey, credential?.identity,
       credential?.secret?.ref, credential?.secret?.value,
       target.userId,
+      target.variant,
     ])).digest('hex')
     if ((this.generations.get(key) ?? 0) !== generationAtLookup &&
       this.identities.get(key) !== identity) {

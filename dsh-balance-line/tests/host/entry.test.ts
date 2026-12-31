@@ -174,7 +174,7 @@ test('official OpenAI skips HTTP and credential access on startup, force, creden
   }
 })
 
-test('state exposes origin-only hints for providers recognized from their declared endpoint', async () => {
+test('state exposes path hints without userinfo or query for providers recognized from their declared endpoint', async () => {
   const host = contextStub({
     settings: { 'llm-pi-ai': { providers: { 'custom-account': {
       baseURL: 'https://url-user:url-secret@api.deepseek.com/v1?key=url-token', apiKeyEnv: 'CUSTOM_KEY',
@@ -188,7 +188,7 @@ test('state exposes origin-only hints for providers recognized from their declar
   const state = await service.getState(false)
   const wire = JSON.parse(JSON.stringify(state)) as Record<string, unknown>
 
-  assert.deepEqual(wire.endpointHints, { 'custom-account': 'https://api.deepseek.com' })
+  assert.deepEqual(wire.endpointHints, { 'custom-account': 'https://api.deepseek.com/v1' })
   assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 66.28, currency: 'CNY' }])
   for (const secret of ['url-secret', 'url-token', 'custom-test-key']) assert.equal(JSON.stringify(wire).includes(secret), false)
 })
@@ -215,7 +215,7 @@ test('Sub2API discovery and source overrides reuse the provider endpoint and key
       const state = await service.getState(false)
       assert.deepEqual(requests, [{ url: 'https://relay.example/v1/usage', authorization: 'Bearer fake-relay-key' }], provider)
       assert.deepEqual(snapshotBySource(state.snapshots, 'sub2api', 'api')?.balances, [{ amount: 12.5, currency: 'USD' }])
-      assert.deepEqual(state.endpointHints, { [provider]: 'https://relay.example' })
+      assert.deepEqual(state.endpointHints, { [provider]: 'https://relay.example/v1' })
       assert.equal(state.snapshots['kimi:api'], undefined)
       assert.equal(state.snapshots['zai:coding-plan'], undefined)
       const report = await service.describeCredentials()

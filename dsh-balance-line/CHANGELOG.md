@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-31
+
+### 新增
+- 火山引擎（`volcengine`）新增 `coding-plan` 套餐额度模式，支持**方舟 Coding Plan**（`GetCodingPlanUsage`）与 **Agent Plan**（`GetAFPUsage`）的 5h / 7d / 30d 已用百分比与重置倒计时，与原有 `api` 账户余额模式并存；同一账号同时订阅两种套餐时各自作为独立实例目标查询和缓存，互不覆盖。
+  - 接口：固定控制面网关 `POST https://open.volcengineapi.com/?Action=...&Version=2024-01-01`，火山 V4 HMAC-SHA256 签名（service `ark`，body `"{}"`，content-type `application/json`），签名实现通过 `volc-sdk-golang` 官方已知测试向量逐字节校验；只用控制台 AK/SK，绝不使用推理 API Key，`redirect: 'error'`。
+  - 自动与手动模式选择：`auto` 下模型端点路径含 `/api/coding` 或 `/api/plan`（或路由 id 含 `coding`/`agent-plan`/`afp`）自动进入套餐模式；普通 `/api/v3` 或 `volces` 路由仍保持账户余额。套餐种类按端点路径（`/api/plan` → Agent Plan，`/api/coding` → Coding Plan）或路由 id 区分；未订阅对应套餐导致无有效窗口时如实报错，不伪造零百分比。
+  - 传输与契约：`UsageRequest` 支持可选 `method`/`body`（POST 固定非敏感 body）；RPC `endpointHints` 改为 origin + pathname（仍剥离 userinfo、query 与 hash），`ProviderResolution`/`UsageTarget`/`RequestInput` 支持可选 `variant` 并纳入实例键与缓存签名。
+
+### 修复
+- 设置页固定端点提示原先写死火山余额接口域名（对 `fixedBaseUrl` 的其它源如 MiMo 也会误显），现按当前模式显示真实固定的官方接口地址。
+
 ## [0.1.2] - 2026-12-31
 
 ### 新增
@@ -61,3 +72,4 @@
 [0.1.0]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
 [0.1.1]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
 [0.1.2]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
+[0.1.3]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
