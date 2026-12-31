@@ -361,6 +361,8 @@ window.__ModuleLoader__.load({
 				if (secretKeyRef !== "") normalized.secretKeyRef = secretKeyRef;
 				const adminKeyRef = cleanString(entry.adminKeyRef);
 				if (adminKeyRef !== "") normalized.adminKeyRef = adminKeyRef;
+				const userId = typeof entry.userId === "number" && Number.isSafeInteger(entry.userId) && entry.userId >= 0 ? String(entry.userId) : cleanString(entry.userId);
+				if (userId !== "") normalized.userId = userId;
 				setOwn(providers, id, normalized);
 			}
 			return providers;
@@ -401,6 +403,10 @@ window.__ModuleLoader__.load({
 				pattern: /sub-?2-?api/
 			},
 			{
+				sourceId: "newapi",
+				pattern: /new[-_]?api/
+			},
+			{
 				sourceId: "openrouter",
 				pattern: /openrouter/
 			},
@@ -423,6 +429,33 @@ window.__ModuleLoader__.load({
 		];
 		/** Volcengine auto-detection accepts only these exact route ids (case-insensitive). */
 		const VOLCENGINE_PROVIDER_IDS = /* @__PURE__ */ new Set(["volces", "volcengine"]);
+		/**
+		* MiMo queries fixed official hosts (`fixedBaseUrl`), so like Volcengine it must
+		* never bind to a route merely containing `mimo` (e.g. a third-party `mimo-relay`).
+		*/
+		const MIMO_PROVIDER_IDS = /* @__PURE__ */ new Set([
+			"mimo",
+			"xiaomi-mimo",
+			"xiaomimimo",
+			"mimo-token-plan",
+			"xiaomi-mimo-token-plan"
+		]);
+		/**
+		* New vendor sources use exact route-id sets (like Volcengine) rather than loose
+		* model-name substrings: a route named `minimax-m2` on a relay is a model label,
+		* not proof that its account is MiniMax official.
+		*/
+		const EXACT_SOURCE_PROVIDER_IDS = /* @__PURE__ */ new Map([
+			["siliconflow", "siliconflow"],
+			["siliconflow-cn", "siliconflow"],
+			["siliconflow-com", "siliconflow"],
+			["minimax", "minimax"],
+			["minimax-cn", "minimax"],
+			["minimax-io", "minimax"],
+			["stepfun", "stepfun"],
+			["stepfun-cn", "stepfun"],
+			["stepfun-ai", "stepfun"]
+		]);
 		const HOST_HINTS = [
 			{
 				sourceId: "deepseek",
@@ -451,6 +484,22 @@ window.__ModuleLoader__.load({
 			{
 				sourceId: "volcengine",
 				pattern: /(^|\.)(volces\.com|volcengineapi\.com)$/
+			},
+			{
+				sourceId: "siliconflow",
+				pattern: /(^|\.)api\.siliconflow\.(cn|com)$/
+			},
+			{
+				sourceId: "minimax",
+				pattern: /(^|\.)(api\.minimaxi\.com|api\.minimax\.cn|api\.minimax\.io)$/
+			},
+			{
+				sourceId: "stepfun",
+				pattern: /(^|\.)api\.stepfun\.(com|ai)$/
+			},
+			{
+				sourceId: "mimo",
+				pattern: /(^|\.)xiaomimimo\.com$/
 			}
 		];
 		/** Exact official API host only: OpenAI-compatible gateway names do not count. */
@@ -476,15 +525,22 @@ window.__ModuleLoader__.load({
 			if (isOfficialOpenAIEndpoint(baseUrl)) return "openai";
 			const normalized = providerId.trim().toLowerCase();
 			if (VOLCENGINE_PROVIDER_IDS.has(normalized)) return "volcengine";
+			if (MIMO_PROVIDER_IDS.has(normalized)) return "mimo";
+			const exactSource = EXACT_SOURCE_PROVIDER_IDS.get(normalized);
+			if (exactSource !== void 0) return exactSource;
+			if (baseUrl !== void 0) {
+				let host;
+				try {
+					host = new URL(baseUrl.trim()).host.toLowerCase();
+				} catch {
+					host = void 0;
+				}
+				if (host !== void 0) {
+					for (const hint of HOST_HINTS) if (hint.pattern.test(host)) return hint.sourceId;
+				}
+			}
 			for (const hint of PROVIDER_HINTS) if (hint.pattern.test(normalized)) return hint.sourceId;
 			if (baseUrl === void 0) return normalized === "openai" || normalized === "openai-official" ? "openai" : void 0;
-			let host;
-			try {
-				host = new URL(baseUrl.trim()).host.toLowerCase();
-			} catch {
-				return;
-			}
-			for (const hint of HOST_HINTS) if (hint.pattern.test(host)) return hint.sourceId;
 		}
 		// src/shared/providers.ts
 		/**
@@ -511,11 +567,92 @@ window.__ModuleLoader__.load({
 			}
 			return /(?:^|[^a-z])kimi[-_ ]?(?:for[-_ ]?coding|coding|code)(?:$|[^a-z])/i.test(provider) ? "coding-plan" : "api";
 		}
-		function withTarget(resolution) {
+		/** MiMo Token Plan lives on its own origin/key line; pay-as-you-go uses the default `api` mode. */
+		function mimoMode(provider, endpoint) {
+			const origin = originOf(endpoint);
+			if (origin !== void 0) {
+				const host = new URL(origin).hostname;
+				if (host.startsWith("token-plan") && host.endsWith(".xiaomimimo.com")) return "coding-plan";
+			}
+			return /token[-_ ]?plan/i.test(provider) ? "coding-plan" : "api";
+		}
+		function originOfDefault(source, mode) {
+			if (source === void 0) return void 0;
+			return originOf(source.defaultBaseUrl[mode]);
+		}
+		/** Official default and mirror origins declared for this source+mode in the catalog. */
+		function officialOriginsFor(source, mode) {
+			if (source === void 0) return [];
+			const listed = source.officialOrigins?.[mode];
+			if (listed !== void 0) return listed;
+			const fallback = originOfDefault(source, mode);
+			return fallback === void 0 ? [] : [fallback];
+		}
+		/** Pure, platform-independent 32-bit FNV-1a hash (key disambiguation only, never security). */
+		function hash32(text, seed) {
+			let hash = seed >>> 0;
+			for (let index = 0; index < text.length; index += 1) {
+				hash ^= text.charCodeAt(index);
+				hash = Math.imul(hash, 16777619) >>> 0;
+			}
+			return hash.toString(16).padStart(8, "0");
+		}
+		/**
+		* Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
+		* used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
+		* which is identical on Host and Client (`entry.baseUrl` when pinned, else the
+		* origin-only `endpointHint`), so both sides compute the exact same key.
+		*/
+		function baseKeyOf(value) {
+			if (value === void 0) return void 0;
+			const trimmed = value.trim().replace(/\/+$/, "").replace(/\/v\d+$/i, "");
+			return trimmed === "" ? void 0 : trimmed;
+		}
+		/**
+		* Stable target/snapshot key for one account instance.
+		*
+		* An account instance is identified by source + mode + effective request base +
+		* credential-ref identity (explicit ref, owner-declared `apiKeyEnv`, or owning
+		* provider when no ref is declared). Only the unambiguous default — an official
+		* origin with neither an explicit ref nor a non-default `ownerKeyEnv` — keeps the
+		* bare `sourceId:mode` key; everything else gets a deterministic suffix.
+		*/
+		function instanceTargetKey(source, resolution, ownerKeyEnv) {
+			const sourceId = resolution.sourceId;
+			const mode = resolution.mode;
+			const baseKey = `${sourceId}:${mode}`;
+			if (mode === "account") return baseKey;
+			const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode);
+			const officialBases = officialOriginsFor(source, mode).map(baseKeyOf);
+			const onOfficialOrigin = effectiveBase !== void 0 && officialBases.includes(effectiveBase);
+			const hasExplicitRef = resolution.apiKeyRef !== void 0 || resolution.secretKeyRef !== void 0;
+			const defaultRef = source?.credentialRefs[mode]?.[0];
+			if (onOfficialOrigin && !hasExplicitRef && !(ownerKeyEnv !== void 0 && ownerKeyEnv !== defaultRef)) return baseKey;
+			const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : ownerKeyEnv !== void 0 ? `env:${ownerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
+			const parts = [
+				effectiveBase ?? "",
+				credentialIdentity,
+				resolution.secretKeyRef ?? "",
+				mode === "admin" ? resolution.userId ?? "" : ""
+			];
+			const serialized = JSON.stringify(parts);
+			return `${baseKey}:${hash32(serialized, 0x811c9dc5)}${hash32(serialized, 0x9e3779b9)}`;
+		}
+		function autoModeFor(source, provider, baseUrl) {
+			if (source.id === "deepseek" && provider === "deepseek-account") return "account";
+			if (source.id === "kimi") return kimiMode(provider, baseUrl);
+			if (source.id === "mimo") return mimoMode(provider, baseUrl);
+			return source.modes.find((mode) => mode !== "admin");
+		}
+		function withTarget(resolution, source, ownerKeyEnv) {
 			if (resolution.sourceId === null || resolution.mode === null) return resolution;
 			return {
 				...resolution,
-				key: `${resolution.sourceId}:${resolution.mode}`
+				key: instanceTargetKey(source, {
+					...resolution,
+					sourceId: resolution.sourceId,
+					mode: resolution.mode
+				}, ownerKeyEnv)
 			};
 		}
 		/**
@@ -524,6 +661,7 @@ window.__ModuleLoader__.load({
 		* for starts working without touching the settings page.
 		*/
 		function resolveProvider(input) {
+			const ownerKeyEnv = input.ownerKeyEnv;
 			const entry = Object.hasOwn(input.config.providers, input.provider) ? input.config.providers[input.provider] : void 0;
 			const accountMode = entry?.mode === "account" || (entry?.mode ?? "auto") === "auto" && input.provider === "deepseek-account";
 			let sourceId = entry?.sourceId ?? suggestSourceId(input.provider, accountMode ? void 0 : entry?.baseUrl ?? input.endpointHint) ?? null;
@@ -559,15 +697,48 @@ window.__ModuleLoader__.load({
 				mode: null,
 				reason: "unknown-source"
 			};
-			if (entry?.mode === "admin" && sourceId === "openai" && source.modes.includes("admin")) return withTarget({
-				provider: input.provider,
-				sourceId,
-				mode: "admin",
-				reason: "configured",
-				baseUrl: "https://api.openai.com",
-				baseUrlPinned: true,
-				...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
-			});
+			if (entry?.mode === "admin" && source.modes.includes("admin")) {
+				if (source.adminEditableBaseUrl !== true) return withTarget({
+					provider: input.provider,
+					sourceId,
+					mode: "admin",
+					reason: "configured",
+					...source.defaultBaseUrl.admin === void 0 ? {} : { baseUrl: source.defaultBaseUrl.admin },
+					baseUrlPinned: true,
+					...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
+				}, source, ownerKeyEnv);
+				if (source.adminOfficialOrigins !== void 0 && source.adminOfficialOrigins.length > 0) {
+					const requestedOrigin = originOf(entry.baseUrl ?? input.endpointHint);
+					const mappedOrigin = requestedOrigin === void 0 ? void 0 : source.adminOriginMap?.[requestedOrigin] ?? requestedOrigin;
+					const adminBaseUrl = mappedOrigin !== void 0 && source.adminOfficialOrigins.includes(mappedOrigin) ? mappedOrigin : source.defaultBaseUrl.admin;
+					return withTarget({
+						provider: input.provider,
+						sourceId,
+						mode: "admin",
+						reason: "configured",
+						...adminBaseUrl === void 0 ? {} : { baseUrl: adminBaseUrl },
+						baseUrlPinned: true,
+						...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
+					}, source, ownerKeyEnv);
+				}
+				const adminBaseUrl = entry.baseUrl ?? input.endpointHint;
+				if (adminBaseUrl === void 0 || adminBaseUrl.trim() === "") return {
+					provider: input.provider,
+					sourceId,
+					mode: null,
+					reason: "needs-endpoint"
+				};
+				return withTarget({
+					provider: input.provider,
+					sourceId,
+					mode: "admin",
+					reason: "configured",
+					baseUrl: adminBaseUrl,
+					baseUrlPinned: true,
+					...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef },
+					...entry.userId === void 0 ? {} : { userId: entry.userId }
+				}, source, ownerKeyEnv);
+			}
 			if (entry?.mode === "admin") return {
 				...base,
 				sourceId,
@@ -592,7 +763,7 @@ window.__ModuleLoader__.load({
 					sourceId,
 					mode: entry.mode,
 					reason: "configured"
-				});
+				}, source, ownerKeyEnv);
 			}
 			if (source.requiresBaseUrl && baseUrl === void 0) return {
 				...base,
@@ -600,7 +771,7 @@ window.__ModuleLoader__.load({
 				mode: null,
 				reason: "needs-endpoint"
 			};
-			const mode = sourceId === "deepseek" && input.provider === "deepseek-account" ? "account" : sourceId === "kimi" ? kimiMode(input.provider, baseUrl) : source.modes.find((mode) => mode !== "admin");
+			const mode = autoModeFor(source, input.provider, baseUrl);
 			if (mode === void 0 || !source.modes.includes(mode)) return {
 				...base,
 				sourceId,
@@ -612,7 +783,7 @@ window.__ModuleLoader__.load({
 				sourceId,
 				mode,
 				reason: "auto"
-			});
+			}, source, ownerKeyEnv);
 		}
 		/**
 		* Display order: the configured order first, then any provider the caller knows
@@ -666,7 +837,8 @@ window.__ModuleLoader__.load({
 					provider,
 					config: input.config,
 					catalog: input.catalog,
-					...endpointHint === void 0 ? {} : { endpointHint }
+					...endpointHint === void 0 ? {} : { endpointHint },
+					...input.keyEnvs?.[provider] === void 0 ? {} : { ownerKeyEnv: input.keyEnvs[provider] }
 				});
 				const sourceId = resolution.sourceId ?? entry?.sourceId ?? suggestSourceId(provider, entry?.baseUrl ?? endpointHint) ?? null;
 				const modes = [
@@ -810,6 +982,303 @@ window.__ModuleLoader__.load({
 				reset
 			};
 		}
+		// src/shared/period.ts
+		/** UTC calendar-month start, independent of the Host/Client local time zone. */
+		function utcMonthStart(now) {
+			const date = new Date(now);
+			return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+		}
+		// src/shared/display.ts
+		const OPENAI_BILLING_URL = "https://platform.openai.com/settings/organization/billing/overview";
+		const CURRENCY_SYMBOLS = {
+			CNY: "¥",
+			USD: "$"
+		};
+		/** `¥66.28`, `$6.80`, `EUR 1.50`; an unknown code keeps its numeric form. */
+		function formatBalance(balance) {
+			const amount = balance.amount.toFixed(2);
+			const currency = balance.currency.trim().toUpperCase();
+			if (currency === "") return amount;
+			const symbol = CURRENCY_SYMBOLS[currency];
+			return symbol === void 0 ? `${currency} ${amount}` : `${symbol}${amount}`;
+		}
+		/** One decimal only when it carries information: `42%`, `42.5%`. */
+		function formatPercent(percent) {
+			const rounded = Math.round(percent * 10) / 10;
+			return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
+		}
+		/** Compact, language-neutral age of a kept reading: `45s`, `12m`, `4h12m`, `3d`. */
+		function formatAge(since, now) {
+			return formatCountdown(now, since) ?? "0s";
+		}
+		/** Compact, language-neutral remaining time: `5d`, `3d4h`, `4h12m`, `12m`, `45s`. */
+		function formatCountdown(resetsAt, now) {
+			if (resetsAt === void 0) return void 0;
+			const seconds = Math.floor(Math.max(0, resetsAt - now) / 1e3);
+			const days = Math.floor(seconds / 86400);
+			if (days >= 1) {
+				const hours = Math.floor(seconds % 86400 / 3600);
+				return hours === 0 ? `${days}d` : `${days}d${hours}h`;
+			}
+			const hours = Math.floor(seconds / 3600);
+			if (hours >= 1) return `${hours}h${Math.floor(seconds % 3600 / 60)}m`;
+			const minutes = Math.floor(seconds / 60);
+			return minutes >= 1 ? `${minutes}m` : `${seconds}s`;
+		}
+		function severityOf(usedPercent, display) {
+			if (usedPercent >= display.thresholdCriticalPercent) return "critical";
+			if (usedPercent >= display.thresholdWarnPercent) return "warn";
+			return "normal";
+		}
+		/**
+		* The status line's content, as data: numbers formatted, states named, nothing
+		* localized. The browser turns `state` and window ids into copy.
+		*
+		* A stale reading stays visible (with the label flagged) because hiding it would
+		* look like "no usage"; a failure with no previous reading shows the error state
+		* instead of a misleading zero.
+		*/
+		function describeStatus(input) {
+			const { status, snapshot, display, now } = input;
+			if (status.kind === "hidden") return [];
+			if (status.kind === "loading") return [{
+				kind: "state",
+				state: "loading"
+			}];
+			if (status.kind === "unconfigured") return [{
+				kind: "state",
+				state: "unconfigured"
+			}];
+			if (status.kind === "needs-endpoint") return [{
+				kind: "state",
+				state: "needs-endpoint"
+			}];
+			if (status.kind === "unsupported") return [{
+				kind: "state",
+				state: "unsupported"
+			}];
+			if (status.kind === "capability-unavailable") return [{
+				kind: "state",
+				state: "capability-unavailable"
+			}];
+			if (snapshot?.currentMonthSpend !== void 0 && snapshot.currentMonthSpend.monthStart !== utcMonthStart(now)) return [{
+				kind: "label",
+				text: input.sourceLabel
+			}, {
+				kind: "state",
+				state: "loading"
+			}];
+			const label = snapshot?.stale === true ? {
+				kind: "label",
+				text: input.sourceLabel,
+				stale: true,
+				staleSince: snapshot.fetchedAt,
+				...snapshot.error === void 0 ? {} : { errorKind: snapshot.error.kind },
+				...snapshot.error?.detail === void 0 ? {} : { errorDetail: snapshot.error.detail }
+			} : {
+				kind: "label",
+				text: input.sourceLabel
+			};
+			if (snapshot === void 0) return [label, {
+				kind: "state",
+				state: "loading"
+			}];
+			if (snapshot.balances.length === 0 && snapshot.windows.length === 0 && snapshot.currentMonthSpend === void 0 && snapshot.tokenUsage === void 0) return [label, snapshot.error === void 0 ? {
+				kind: "state",
+				state: "loading"
+			} : {
+				kind: "state",
+				state: "error",
+				errorKind: snapshot.error.kind,
+				...snapshot.error.detail === void 0 ? {} : { errorDetail: snapshot.error.detail }
+			}];
+			const segments = [label];
+			if (snapshot.currentMonthSpend !== void 0) {
+				const spend = snapshot.currentMonthSpend;
+				segments.push({
+					kind: "spend",
+					...spend,
+					amount: spend.amount === null ? null : formatBalance({
+						amount: spend.amount,
+						currency: spend.currency
+					})
+				});
+			}
+			for (const balance of snapshot.balances) segments.push({
+				kind: "balance",
+				amount: formatBalance(balance),
+				currency: balance.currency,
+				...balance.granted === void 0 ? {} : { granted: balance.granted },
+				...balance.toppedUp === void 0 ? {} : { toppedUp: balance.toppedUp }
+			});
+			if (snapshot.balances.length === 0 && snapshot.tokenUsage !== void 0) segments.push({
+				kind: "usage",
+				amount: formatBalance({
+					amount: snapshot.tokenUsage.amount,
+					currency: snapshot.tokenUsage.currency
+				}),
+				currency: snapshot.tokenUsage.currency
+			});
+			for (const window of snapshot.windows) {
+				const segment = {
+					kind: "window",
+					windowId: window.id,
+					percent: formatPercent(window.usedPercent),
+					severity: severityOf(window.usedPercent, display)
+				};
+				if (window.used !== void 0 && window.limit !== void 0) {
+					segment.used = window.used;
+					segment.limit = window.limit;
+				}
+				if (window.resetsAt !== void 0 && window.resetsAt > now) segment.resetsAt = window.resetsAt;
+				if (display.progressBar) segment.progress = Math.min(100, Math.max(0, window.usedPercent));
+				segments.push(segment);
+			}
+			return segments;
+		}
+		// src/client/status-text.ts
+		/**
+		* Window ids are data, not copy: `5h` is the same in every language. When the
+		* dictionary has no entry the raw id is shown rather than the lookup key.
+		*/
+		function windowLabel(id, t) {
+			const key = `window.${id}`;
+			const text = t(key);
+			return text === key ? id : text;
+		}
+		/** Mode label tailored to the selected source (Admin and API mean different things per protocol). */
+		function modeLabelFor(sourceId, mode, t) {
+			if (mode === "account") return t("modeAccount");
+			if (mode === "coding-plan") return t("modeCodingPlan");
+			if (mode === "hidden") return t("modeHidden");
+			if (mode === "auto") return t("modeAuto");
+			if (mode === "admin") {
+				if (sourceId === "newapi") return t("modeAdminNewApi");
+				if (sourceId !== void 0 && sourceId !== "openai") return t("modeAdminBalance");
+				return t("modeAdmin");
+			}
+			if (mode === "api" && sourceId === "newapi") return t("modeApiToken");
+			return t("modeApi");
+		}
+		/** Join the pieces of a tooltip, dropping the ones that do not apply. */
+		function tooltipOf(pieces) {
+			const present = pieces.filter((piece) => piece !== void 0 && piece !== "");
+			return present.length === 0 ? void 0 : present.join(" · ");
+		}
+		function failureReason(kind, detail, t) {
+			if (kind === void 0) return detail;
+			return detail === void 0 ? t(`error.${kind}`) : `${t(`error.${kind}`)}: ${detail}`;
+		}
+		function localTime(epochMs) {
+			return new Date(epochMs).toLocaleTimeString();
+		}
+		/**
+		* Turn the host's language-neutral segments into render-ready parts.
+		*
+		* Every part also carries a tooltip: the line has room for one number per window,
+		* while the useful context (which source and mode this reading belongs to, when it
+		* was last refreshed, when a window resets, how a balance splits) does not fit.
+		*/
+		function statusParts(input) {
+			const { segments, t, now, sourceLabel, modeLabel } = input;
+			const context = tooltipOf([sourceLabel === void 0 ? void 0 : t("tipSource", { source: sourceLabel }), modeLabel === void 0 ? void 0 : t("tipMode", { mode: modeLabel })]);
+			const parts = [];
+			for (const segment of segments) switch (segment.kind) {
+				case "label": {
+					const staleHint = segment.stale === true ? t("staleHint") : void 0;
+					const tooltip = tooltipOf([
+						staleHint,
+						segment.staleSince === void 0 ? void 0 : t("tipUpdated", { age: formatAge(segment.staleSince, now) }),
+						failureReason(segment.errorKind, segment.errorDetail, t),
+						context
+					]);
+					parts.push({
+						kind: "label",
+						text: segment.text,
+						stale: segment.stale === true,
+						...tooltip === void 0 ? {} : { tooltip }
+					});
+					if (segment.staleSince !== void 0) parts.push({
+						kind: "age",
+						text: t("staleAgo", { age: formatAge(segment.staleSince, now) }),
+						...staleHint === void 0 ? {} : { tooltip: staleHint }
+					});
+					break;
+				}
+				case "balance": {
+					const split = segment.granted === void 0 && segment.toppedUp === void 0 ? void 0 : t("tipBalanceSplit", {
+						granted: segment.granted === void 0 ? "—" : String(segment.granted),
+						toppedUp: segment.toppedUp === void 0 ? "—" : String(segment.toppedUp)
+					});
+					parts.push({
+						kind: "balance",
+						text: segment.amount,
+						currency: segment.currency,
+						...tooltipOf([split, context]) === void 0 ? {} : { tooltip: tooltipOf([split, context]) }
+					});
+					break;
+				}
+				case "usage": {
+					const tooltip = tooltipOf([t("tipTokenUsageUnlimited"), context]);
+					parts.push({
+						kind: "usage",
+						text: t("tokenUsageLabel", { amount: segment.amount }),
+						...tooltip === void 0 ? {} : { tooltip }
+					});
+					break;
+				}
+				case "spend": {
+					const start = new Date(segment.monthStart).toISOString();
+					const end = new Date(segment.monthEnd).toISOString();
+					parts.push({
+						kind: "spend",
+						text: t("organizationSpend", {
+							month: start.slice(0, 7),
+							amount: segment.amount ?? t("spendNoData")
+						}),
+						tooltip: tooltipOf([
+							t("tipSpendPeriod", {
+								start,
+								end
+							}),
+							input.fetchedAt === void 0 ? void 0 : t("tipSpendAsOf", { time: new Date(input.fetchedAt).toISOString() }),
+							t("tipSpendScope"),
+							t("tipSpendCaveat"),
+							context
+						])
+					});
+					break;
+				}
+				case "window": {
+					const countdown = formatCountdown(segment.resetsAt, now);
+					const resetHint = segment.resetsAt === void 0 ? void 0 : t("tipResets", { time: localTime(segment.resetsAt) });
+					parts.push({
+						kind: "window",
+						id: segment.windowId,
+						text: segment.used !== void 0 && segment.limit !== void 0 ? `${windowLabel(segment.windowId, t)} ${segment.used}/${segment.limit}` : `${windowLabel(segment.windowId, t)} ${segment.percent}`,
+						percent: segment.percent,
+						severity: segment.severity,
+						...countdown === void 0 ? {} : { countdown },
+						...segment.progress === void 0 ? {} : { progress: segment.progress },
+						...tooltipOf([resetHint, context]) === void 0 ? {} : { tooltip: tooltipOf([resetHint, context]) }
+					});
+					break;
+				}
+				case "state": {
+					const reason = segment.state === "capability-unavailable" ? t("openaiUsageUnavailable") : failureReason(segment.errorKind, segment.errorDetail, t);
+					parts.push({
+						kind: "state",
+						state: segment.state,
+						text: t(`state.${segment.state}`),
+						...segment.errorKind === void 0 ? {} : { errorKind: segment.errorKind },
+						...segment.errorDetail === void 0 ? {} : { errorDetail: segment.errorDetail },
+						...tooltipOf([reason, context]) === void 0 ? {} : { tooltip: tooltipOf([reason, context]) }
+					});
+					break;
+				}
+			}
+			return parts;
+		}
 		// src/client/SettingsSection.tsx
 		const SECTION = {
 			display: "flex",
@@ -857,17 +1326,7 @@ window.__ModuleLoader__.load({
 		};
 		/** Models are listed for orientation only, so the line stays short. */
 		const MAX_MODELS_SHOWN = 6;
-		function modeLabel(mode, t) {
-			if (mode === "account") return t("modeAccount");
-			if (mode === "api") return t("modeApi");
-			if (mode === "admin") return t("modeAdmin");
-			if (mode === "coding-plan") return t("modeCodingPlan");
-			if (mode === "hidden") return t("modeHidden");
-			return t("modeAuto");
-		}
-		function windowModeLabel(mode, t) {
-			return modeLabel(mode, t);
-		}
+		const USER_ID_PATTERN = /^\d{1,20}$/;
 		function invalidCredentialRef(ref) {
 			return ref !== void 0 && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref);
 		}
@@ -982,7 +1441,7 @@ window.__ModuleLoader__.load({
 						children: [
 							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 								style: MUTED,
-								children: t(props.secret === true ? "secretCredential" : props.accessKey === true ? "accessKeyCredential" : props.admin === true ? "adminCredential" : "credential")
+								children: props.customLabel ?? t(props.secret === true ? "secretCredential" : props.accessKey === true ? "accessKeyCredential" : props.admin === true ? "adminCredential" : "credential")
 							}),
 							(candidates.length === 0 ? props.refs.map((ref) => ({
 								ref,
@@ -1022,7 +1481,7 @@ window.__ModuleLoader__.load({
 								value: draft,
 								disabled: pending || props.routeChanged || !writable || props.credentials === void 0,
 								placeholder: t("credentialPlaceholder"),
-								"aria-label": t(props.secret === true ? "secretCredential" : props.accessKey === true ? "accessKeyCredential" : props.admin === true ? "adminCredential" : "credential"),
+								"aria-label": props.customLabel ?? t(props.secret === true ? "secretCredential" : props.accessKey === true ? "accessKeyCredential" : props.admin === true ? "adminCredential" : "credential"),
 								onChange: (event) => {
 									if (!pending && !props.routeChanged && writable) setDraft({
 										ref: configuredRef,
@@ -1067,7 +1526,7 @@ window.__ModuleLoader__.load({
 			if (resolution.reason === "unknown-source") return t("unknownSource");
 			if (resolution.reason === "capability-unavailable") return t("openaiUsageUnavailable");
 			if (resolution.reason === "unsupported" || resolution.mode === null || resolution.sourceId === null) return t("modeUnsupported");
-			const target = `${catalog.find((entry) => entry.id === resolution.sourceId)?.displayName ?? resolution.sourceId} · ${windowModeLabel(resolution.mode, t)}`;
+			const target = `${catalog.find((entry) => entry.id === resolution.sourceId)?.displayName ?? resolution.sourceId} · ${modeLabelFor(resolution.sourceId, resolution.mode, t)}`;
 			return resolution.reason === "auto" ? t("detectedAs", { target }) : t("showsAs", { target });
 		}
 		function ProviderCard(props) {
@@ -1079,6 +1538,9 @@ window.__ModuleLoader__.load({
 			const secretRefs = refMode === void 0 ? [] : [...resolvedSource?.secretCredentialRefs?.[refMode] ?? []];
 			const accountMode = row.resolution.mode === "account";
 			const adminMode = row.selected === "admin";
+			const labelSourceId = row.resolution.sourceId ?? entry?.sourceId;
+			const userIdInvalid = adminMode && resolvedSource?.adminRequiresUserId === true && entry?.userId !== void 0 && entry.userId !== "" && !USER_ID_PATTERN.test(entry.userId);
+			const adminWarningKey = labelSourceId === "newapi" ? "adminWarningNewApi" : labelSourceId === "minimax" ? "adminWarningMiniMax" : labelSourceId === "openai" || labelSourceId === void 0 ? "adminWarning" : "adminWarningGeneric";
 			const modelNames = row.models.map((model) => model.name);
 			const listed = modelNames.slice(0, MAX_MODELS_SHOWN).join(" · ");
 			const suffix = modelNames.length > MAX_MODELS_SHOWN ? ", …" : "";
@@ -1133,13 +1595,13 @@ window.__ModuleLoader__.load({
 										value: row.selected,
 										disabled: true,
 										children: [
-											modeLabel(row.selected, t),
+											modeLabelFor(labelSourceId, row.selected, t),
 											" — ",
 											t("modeUnsupported")
 										]
 									}), row.modes.map((mode) => /* @__PURE__ */ (0, react_jsx_runtime.jsx)("option", {
 										value: mode,
-										children: modeLabel(mode, t)
+										children: modeLabelFor(labelSourceId, mode, t)
 									}, mode))]
 								})
 							]
@@ -1227,8 +1689,45 @@ window.__ModuleLoader__.load({
 							adminMode ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
 								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 									style: MUTED,
-									children: t("adminWarning")
+									children: t(adminWarningKey)
 								}),
+								resolvedSource?.adminEditableBaseUrl === true ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									style: ROW,
+									children: [
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+											style: MUTED,
+											children: t("baseUrl")
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)(DraftInput, {
+											resetKey: props.resetKey,
+											disabled: props.disabled,
+											value: entry?.baseUrl ?? "",
+											label: t("baseUrl"),
+											placeholder: row.resolution.baseUrl ?? resolvedSource.defaultBaseUrl.admin ?? t("baseUrlPlaceholder"),
+											width: "320px",
+											onCommit: (value) => {
+												if (value === "") props.onClearField([
+													"providers",
+													row.provider,
+													"baseUrl"
+												]);
+												else props.onField([
+													"providers",
+													row.provider,
+													"baseUrl"
+												], value);
+											}
+										}),
+										row.resolution.baseUrl !== void 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+											style: MUTED,
+											children: t("adminEffectiveEndpoint", { baseUrl: row.resolution.baseUrl })
+										}) : null
+									]
+								}) : null,
+								resolvedSource?.adminOfficialOrigins !== void 0 && resolvedSource.adminOfficialOrigins.length > 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+									style: MUTED,
+									children: t("adminOfficialOriginsHint", { origins: resolvedSource.adminOfficialOrigins.join(" / ") })
+								}) : null,
 								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
 									style: ROW,
 									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
@@ -1257,8 +1756,38 @@ window.__ModuleLoader__.load({
 								}),
 								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 									style: MUTED,
-									children: t("adminKeyRefHint")
+									children: t(labelSourceId === "openai" || labelSourceId === void 0 ? "adminKeyRefHint" : "adminKeyRefHintGeneric")
 								}),
+								resolvedSource?.adminRequiresUserId === true ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									style: ROW,
+									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+										style: MUTED,
+										children: t("userIdLabel")
+									}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(DraftInput, {
+										resetKey: props.resetKey,
+										disabled: props.disabled,
+										value: entry?.userId ?? "",
+										invalid: userIdInvalid,
+										label: t("userIdLabel"),
+										placeholder: t("userIdPlaceholder"),
+										width: "220px",
+										onCommit: (value) => {
+											if (value === "") props.onClearField([
+												"providers",
+												row.provider,
+												"userId"
+											]);
+											else props.onField([
+												"providers",
+												row.provider,
+												"userId"
+											], value);
+										}
+									})]
+								}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+									style: MUTED,
+									children: userIdInvalid ? t("userIdInvalid") : entry?.userId === void 0 ? t("userIdRequired") : t("userIdHint")
+								})] }) : null,
 								entry?.adminKeyRef === void 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 									role: "status",
 									style: MUTED,
@@ -1266,6 +1795,7 @@ window.__ModuleLoader__.load({
 								}) : /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CredentialPanel, {
 									t,
 									admin: true,
+									customLabel: labelSourceId === "newapi" ? t("accessTokenCredential") : void 0,
 									refs: [entry.adminKeyRef],
 									refOverride: entry.adminKeyRef,
 									description: props.description,
@@ -1444,7 +1974,8 @@ window.__ModuleLoader__.load({
 					provider,
 					config,
 					catalog: state.catalog,
-					endpointHint: state.endpointHints?.[provider]
+					endpointHint: state.endpointHints?.[provider],
+					...state.keyEnvs?.[provider] === void 0 ? {} : { ownerKeyEnv: state.keyEnvs[provider] }
 				});
 				return JSON.stringify([
 					entry?.mode ?? "auto",
@@ -1453,11 +1984,14 @@ window.__ModuleLoader__.load({
 					entry?.apiKeyRef,
 					entry?.secretKeyRef,
 					entry?.adminKeyRef,
+					entry?.userId,
+					target.key,
 					target.sourceId,
 					target.mode,
 					target.baseUrl,
 					target.apiKeyRef,
-					target.secretKeyRef
+					target.secretKeyRef,
+					target.userId
 				]);
 			};
 			const rows = buildProviderRows({
@@ -1465,9 +1999,20 @@ window.__ModuleLoader__.load({
 				config,
 				catalog: state.catalog,
 				registry: state.modelRegistry,
-				endpointHints: state.endpointHints
+				endpointHints: state.endpointHints,
+				keyEnvs: state.keyEnvs
 			});
-			const invalidRefs = rows.some((row) => invalidCredentialRef(row.selected === "admin" ? config.providers[row.provider]?.adminKeyRef : row.resolution.apiKeyRef) || invalidCredentialRef(config.providers[row.provider]?.secretKeyRef));
+			const invalidUserIds = rows.some((row) => {
+				if (row.selected !== "admin") return false;
+				const sourceId = row.resolution.sourceId ?? config.providers[row.provider]?.sourceId;
+				if ((sourceId === void 0 ? void 0 : state.catalog.find((candidate) => candidate.id === sourceId))?.adminRequiresUserId !== true) return false;
+				const userId = config.providers[row.provider]?.userId;
+				return userId !== void 0 && userId !== "" && !USER_ID_PATTERN.test(userId);
+			});
+			const invalidRefs = invalidUserIds || rows.some((row) => {
+				const entry = config.providers[row.provider];
+				return invalidCredentialRef(row.selected === "admin" ? entry?.adminKeyRef : row.resolution.apiKeyRef) || invalidCredentialRef(entry?.secretKeyRef);
+			});
 			const write = (path, value) => draft.stage([{
 				op: "set",
 				path,
@@ -1662,7 +2207,7 @@ window.__ModuleLoader__.load({
 							invalidRefs ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 								role: "alert",
 								style: MUTED,
-								children: t("credentialRefInvalid")
+								children: t(invalidUserIds ? "userIdInvalid" : "credentialRefInvalid")
 							}) : null,
 							draft.stale ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 								role: "status",
@@ -1681,272 +2226,6 @@ window.__ModuleLoader__.load({
 					})
 				]
 			});
-		}
-		// src/shared/period.ts
-		/** UTC calendar-month start, independent of the Host/Client local time zone. */
-		function utcMonthStart(now) {
-			const date = new Date(now);
-			return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
-		}
-		// src/shared/display.ts
-		const OPENAI_BILLING_URL = "https://platform.openai.com/settings/organization/billing/overview";
-		const CURRENCY_SYMBOLS = {
-			CNY: "¥",
-			USD: "$"
-		};
-		/** `¥66.28`, `$6.80`, `EUR 1.50`; an unknown code keeps its numeric form. */
-		function formatBalance(balance) {
-			const amount = balance.amount.toFixed(2);
-			const currency = balance.currency.trim().toUpperCase();
-			if (currency === "") return amount;
-			const symbol = CURRENCY_SYMBOLS[currency];
-			return symbol === void 0 ? `${currency} ${amount}` : `${symbol}${amount}`;
-		}
-		/** One decimal only when it carries information: `42%`, `42.5%`. */
-		function formatPercent(percent) {
-			const rounded = Math.round(percent * 10) / 10;
-			return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
-		}
-		/** Compact, language-neutral age of a kept reading: `45s`, `12m`, `4h12m`, `3d`. */
-		function formatAge(since, now) {
-			return formatCountdown(now, since) ?? "0s";
-		}
-		/** Compact, language-neutral remaining time: `5d`, `3d4h`, `4h12m`, `12m`, `45s`. */
-		function formatCountdown(resetsAt, now) {
-			if (resetsAt === void 0) return void 0;
-			const seconds = Math.floor(Math.max(0, resetsAt - now) / 1e3);
-			const days = Math.floor(seconds / 86400);
-			if (days >= 1) {
-				const hours = Math.floor(seconds % 86400 / 3600);
-				return hours === 0 ? `${days}d` : `${days}d${hours}h`;
-			}
-			const hours = Math.floor(seconds / 3600);
-			if (hours >= 1) return `${hours}h${Math.floor(seconds % 3600 / 60)}m`;
-			const minutes = Math.floor(seconds / 60);
-			return minutes >= 1 ? `${minutes}m` : `${seconds}s`;
-		}
-		function severityOf(usedPercent, display) {
-			if (usedPercent >= display.thresholdCriticalPercent) return "critical";
-			if (usedPercent >= display.thresholdWarnPercent) return "warn";
-			return "normal";
-		}
-		/**
-		* The status line's content, as data: numbers formatted, states named, nothing
-		* localized. The browser turns `state` and window ids into copy.
-		*
-		* A stale reading stays visible (with the label flagged) because hiding it would
-		* look like "no usage"; a failure with no previous reading shows the error state
-		* instead of a misleading zero.
-		*/
-		function describeStatus(input) {
-			const { status, snapshot, display, now } = input;
-			if (status.kind === "hidden") return [];
-			if (status.kind === "loading") return [{
-				kind: "state",
-				state: "loading"
-			}];
-			if (status.kind === "unconfigured") return [{
-				kind: "state",
-				state: "unconfigured"
-			}];
-			if (status.kind === "needs-endpoint") return [{
-				kind: "state",
-				state: "needs-endpoint"
-			}];
-			if (status.kind === "unsupported") return [{
-				kind: "state",
-				state: "unsupported"
-			}];
-			if (status.kind === "capability-unavailable") return [{
-				kind: "state",
-				state: "capability-unavailable"
-			}];
-			if (snapshot?.currentMonthSpend !== void 0 && snapshot.currentMonthSpend.monthStart !== utcMonthStart(now)) return [{
-				kind: "label",
-				text: input.sourceLabel
-			}, {
-				kind: "state",
-				state: "loading"
-			}];
-			const label = snapshot?.stale === true ? {
-				kind: "label",
-				text: input.sourceLabel,
-				stale: true,
-				staleSince: snapshot.fetchedAt,
-				...snapshot.error === void 0 ? {} : { errorKind: snapshot.error.kind },
-				...snapshot.error?.detail === void 0 ? {} : { errorDetail: snapshot.error.detail }
-			} : {
-				kind: "label",
-				text: input.sourceLabel
-			};
-			if (snapshot === void 0) return [label, {
-				kind: "state",
-				state: "loading"
-			}];
-			if (snapshot.balances.length === 0 && snapshot.windows.length === 0 && snapshot.currentMonthSpend === void 0) return [label, snapshot.error === void 0 ? {
-				kind: "state",
-				state: "loading"
-			} : {
-				kind: "state",
-				state: "error",
-				errorKind: snapshot.error.kind,
-				...snapshot.error.detail === void 0 ? {} : { errorDetail: snapshot.error.detail }
-			}];
-			const segments = [label];
-			if (snapshot.currentMonthSpend !== void 0) {
-				const spend = snapshot.currentMonthSpend;
-				segments.push({
-					kind: "spend",
-					...spend,
-					amount: spend.amount === null ? null : formatBalance({
-						amount: spend.amount,
-						currency: spend.currency
-					})
-				});
-			}
-			for (const balance of snapshot.balances) segments.push({
-				kind: "balance",
-				amount: formatBalance(balance),
-				currency: balance.currency,
-				...balance.granted === void 0 ? {} : { granted: balance.granted },
-				...balance.toppedUp === void 0 ? {} : { toppedUp: balance.toppedUp }
-			});
-			for (const window of snapshot.windows) {
-				const segment = {
-					kind: "window",
-					windowId: window.id,
-					percent: formatPercent(window.usedPercent),
-					severity: severityOf(window.usedPercent, display)
-				};
-				if (window.used !== void 0 && window.limit !== void 0) {
-					segment.used = window.used;
-					segment.limit = window.limit;
-				}
-				if (window.resetsAt !== void 0 && window.resetsAt > now) segment.resetsAt = window.resetsAt;
-				if (display.progressBar) segment.progress = Math.min(100, Math.max(0, window.usedPercent));
-				segments.push(segment);
-			}
-			return segments;
-		}
-		// src/client/status-text.ts
-		/**
-		* Window ids are data, not copy: `5h` is the same in every language. When the
-		* dictionary has no entry the raw id is shown rather than the lookup key.
-		*/
-		function windowLabel(id, t) {
-			const key = `window.${id}`;
-			const text = t(key);
-			return text === key ? id : text;
-		}
-		/** Join the pieces of a tooltip, dropping the ones that do not apply. */
-		function tooltipOf(pieces) {
-			const present = pieces.filter((piece) => piece !== void 0 && piece !== "");
-			return present.length === 0 ? void 0 : present.join(" · ");
-		}
-		function failureReason(kind, detail, t) {
-			if (kind === void 0) return detail;
-			return detail === void 0 ? t(`error.${kind}`) : `${t(`error.${kind}`)}: ${detail}`;
-		}
-		function localTime(epochMs) {
-			return new Date(epochMs).toLocaleTimeString();
-		}
-		/**
-		* Turn the host's language-neutral segments into render-ready parts.
-		*
-		* Every part also carries a tooltip: the line has room for one number per window,
-		* while the useful context (which source and mode this reading belongs to, when it
-		* was last refreshed, when a window resets, how a balance splits) does not fit.
-		*/
-		function statusParts(input) {
-			const { segments, t, now, sourceLabel, modeLabel } = input;
-			const context = tooltipOf([sourceLabel === void 0 ? void 0 : t("tipSource", { source: sourceLabel }), modeLabel === void 0 ? void 0 : t("tipMode", { mode: modeLabel })]);
-			const parts = [];
-			for (const segment of segments) switch (segment.kind) {
-				case "label": {
-					const staleHint = segment.stale === true ? t("staleHint") : void 0;
-					const tooltip = tooltipOf([
-						staleHint,
-						segment.staleSince === void 0 ? void 0 : t("tipUpdated", { age: formatAge(segment.staleSince, now) }),
-						failureReason(segment.errorKind, segment.errorDetail, t),
-						context
-					]);
-					parts.push({
-						kind: "label",
-						text: segment.text,
-						stale: segment.stale === true,
-						...tooltip === void 0 ? {} : { tooltip }
-					});
-					if (segment.staleSince !== void 0) parts.push({
-						kind: "age",
-						text: t("staleAgo", { age: formatAge(segment.staleSince, now) }),
-						...staleHint === void 0 ? {} : { tooltip: staleHint }
-					});
-					break;
-				}
-				case "balance": {
-					const split = segment.granted === void 0 && segment.toppedUp === void 0 ? void 0 : t("tipBalanceSplit", {
-						granted: segment.granted === void 0 ? "—" : String(segment.granted),
-						toppedUp: segment.toppedUp === void 0 ? "—" : String(segment.toppedUp)
-					});
-					parts.push({
-						kind: "balance",
-						text: segment.amount,
-						currency: segment.currency,
-						...tooltipOf([split, context]) === void 0 ? {} : { tooltip: tooltipOf([split, context]) }
-					});
-					break;
-				}
-				case "spend": {
-					const start = new Date(segment.monthStart).toISOString();
-					const end = new Date(segment.monthEnd).toISOString();
-					parts.push({
-						kind: "spend",
-						text: t("organizationSpend", {
-							month: start.slice(0, 7),
-							amount: segment.amount ?? t("spendNoData")
-						}),
-						tooltip: tooltipOf([
-							t("tipSpendPeriod", {
-								start,
-								end
-							}),
-							input.fetchedAt === void 0 ? void 0 : t("tipSpendAsOf", { time: new Date(input.fetchedAt).toISOString() }),
-							t("tipSpendScope"),
-							t("tipSpendCaveat"),
-							context
-						])
-					});
-					break;
-				}
-				case "window": {
-					const countdown = formatCountdown(segment.resetsAt, now);
-					const resetHint = segment.resetsAt === void 0 ? void 0 : t("tipResets", { time: localTime(segment.resetsAt) });
-					parts.push({
-						kind: "window",
-						id: segment.windowId,
-						text: segment.used !== void 0 && segment.limit !== void 0 ? `${windowLabel(segment.windowId, t)} ${segment.used}/${segment.limit}` : `${windowLabel(segment.windowId, t)} ${segment.percent}`,
-						percent: segment.percent,
-						severity: segment.severity,
-						...countdown === void 0 ? {} : { countdown },
-						...segment.progress === void 0 ? {} : { progress: segment.progress },
-						...tooltipOf([resetHint, context]) === void 0 ? {} : { tooltip: tooltipOf([resetHint, context]) }
-					});
-					break;
-				}
-				case "state": {
-					const reason = segment.state === "capability-unavailable" ? t("openaiUsageUnavailable") : failureReason(segment.errorKind, segment.errorDetail, t);
-					parts.push({
-						kind: "state",
-						state: segment.state,
-						text: t(`state.${segment.state}`),
-						...segment.errorKind === void 0 ? {} : { errorKind: segment.errorKind },
-						...segment.errorDetail === void 0 ? {} : { errorDetail: segment.errorDetail },
-						...tooltipOf([reason, context]) === void 0 ? {} : { tooltip: tooltipOf([reason, context]) }
-					});
-					break;
-				}
-			}
-			return parts;
 		}
 		// src/client/StatusLine.tsx
 		/**
@@ -2075,7 +2354,8 @@ window.__ModuleLoader__.load({
 					children: part.text
 				}, key);
 				case "balance":
-				case "spend": return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+				case "spend":
+				case "usage": return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 					style: { color: "var(--dsw-alias-label-secondary)" },
 					children: part.text
 				}, key);
@@ -2145,7 +2425,8 @@ window.__ModuleLoader__.load({
 				provider: current.provider,
 				config,
 				catalog: state.catalog,
-				endpointHint: state.endpointHints?.[current.provider]
+				endpointHint: state.endpointHints?.[current.provider],
+				...state.keyEnvs?.[current.provider] === void 0 ? {} : { ownerKeyEnv: state.keyEnvs[current.provider] }
 			}), state.catalog.length === 0);
 			if (status.kind === "hidden") return null;
 			const kept = status.kind === "ready" ? state.snapshots[status.key] : void 0;
@@ -2174,7 +2455,7 @@ window.__ModuleLoader__.load({
 				now,
 				...snapshot === void 0 ? {} : { fetchedAt: snapshot.fetchedAt },
 				...sourceLabel === "" ? {} : { sourceLabel },
-				...status.kind === "ready" ? { modeLabel: status.mode === "account" ? t("modeAccount") : status.mode === "api" ? t("modeApi") : status.mode === "admin" ? t("modeAdmin") : t("modeCodingPlan") } : {}
+				...status.kind === "ready" ? { modeLabel: modeLabelFor(status.sourceId, status.mode, t) } : {}
 			});
 			if (fullParts.length === 0) return null;
 			return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
@@ -2220,12 +2501,27 @@ window.__ModuleLoader__.load({
 			modeAuto: "自动",
 			modeApi: "API Key 余额",
 			modeAdmin: "组织月消费（Admin Key）",
+			modeApiToken: "API Key 额度",
+			modeAdminBalance: "按量余额（Admin Key）",
+			modeAdminNewApi: "账户余额（访问令牌）",
 			adminCredential: "Admin Key",
+			accessTokenCredential: "系统访问令牌",
 			adminWarning: "Admin Key 权限较高，请创建专用密钥，仅授予只读 Usage 权限。只查询组织消费，不读取预付余额或 ChatGPT/Codex 订阅额度。",
 			adminKeyRef: "Admin 凭据名（必填）",
 			adminKeyRefHint: "只使用显式指定的 Admin 凭据；不自动发现，不复用推理 API Key 或供应商接口地址。",
+			adminWarningMiniMax: "Admin Key 权限较高，请使用控制台专用管理密钥。这里只查询账户按量余额（不查套餐额度），且只发往 MiniMax 官方域名。",
+			adminWarningNewApi: "填写 New API 站点的「系统访问令牌」（不是 sk- 推理 Key）和下方用户 ID，查询该站点账户钱包余额；只发往该站点 origin。查单个 Key 额度请改用「API Key 额度」模式。",
+			adminKeyRefHintGeneric: "只使用显式指定的凭据；不自动发现、不复用推理 API Key。",
+			adminOfficialOriginsHint: "管理密钥只发往官方域名 {origins}；填其他地址会自动改用默认官方域名。",
+			adminEffectiveEndpoint: "实际请求地址：{baseUrl}",
+			adminWarningGeneric: "管理密钥权限较高，请使用专用凭据；自动模式不会使用此密钥。",
+			userIdLabel: "用户 ID",
+			userIdRequired: "请填写站点的数字用户 ID（纯数字），否则无法查询账户余额。",
+			userIdPlaceholder: "站点后台的数字用户 ID",
+			userIdHint: "New API 站点的数字用户 ID（在站点个人设置页查看），与上方访问令牌配对。",
+			userIdInvalid: "用户 ID 必须是纯数字（1–20 位）。",
 			adminKeyRefRequired: "请先填写专用 Admin 凭据名并保存设置，再粘贴 Admin Key。",
-			adminCredentialHint: "Admin Key 立即写入 DSH 凭据库，不属于设置草稿；重置不会撤回密钥修改。",
+			adminCredentialHint: "凭据立即写入 DSH 凭据库，不属于设置草稿；重置不会撤回密钥修改。",
 			modeAccount: "账号余额",
 			accountConnected: "已连接 Harness 登录账号",
 			accountSignInRequired: "请先在 Harness 账号设置中登录",
@@ -2298,6 +2594,8 @@ window.__ModuleLoader__.load({
 			tipUpdated: "上次成功更新 {age} 前",
 			tipResets: "重置于 {time}",
 			tipBalanceSplit: "赠送 {granted} · 充值 {toppedUp}",
+			tokenUsageLabel: "已用 {amount}",
+			tipTokenUsageUnlimited: "当前 API Key 额度无上限，无法给出余额，这里显示累计已用金额；如需账户钱包余额请改用管理令牌模式。",
 			tipMore: "悬停查看详情",
 			organizationSpend: "组织 {month} 消费 {amount}",
 			spendNoData: "暂无数据",
@@ -2311,7 +2609,8 @@ window.__ModuleLoader__.load({
 			"window.30d": "30d",
 			"window.month": "月总额度",
 			"window.month-code": "编程月用量",
-			"window.free-day": "免费请求"
+			"window.free-day": "免费请求",
+			"window.credits": "额度"
 		};
 		const en = {
 			nav: "Balance Line",
@@ -2340,12 +2639,27 @@ window.__ModuleLoader__.load({
 			modeAuto: "Auto",
 			modeApi: "API Key balance",
 			modeAdmin: "Organization spend (Admin Key)",
+			modeApiToken: "API key quota",
+			modeAdminBalance: "Balance (Admin Key)",
+			modeAdminNewApi: "Account balance (access token)",
 			adminCredential: "Admin Key",
+			accessTokenCredential: "Access token",
 			adminWarning: "Admin Keys are high-privilege. Create a dedicated key with read-only Usage permission. This reads organization spend, not prepaid balance or ChatGPT/Codex subscription quota.",
 			adminKeyRef: "Admin credential name (required)",
 			adminKeyRefHint: "Uses only the explicit Admin credential: no automatic discovery, inference API key reuse, or provider endpoint inheritance.",
+			adminWarningMiniMax: "Admin Keys are high-privilege; use a dedicated console management key. This reads pay-as-you-go account balance only (not plan quota) and only contacts official MiniMax hosts.",
+			adminWarningNewApi: "Enter the New API site system access token (not an sk- inference key) and the numeric user ID below to read the account wallet; sent only to this site origin. Use API key quota mode for one key’s allowance.",
+			adminKeyRefHintGeneric: "Uses only the explicitly chosen credential: no automatic discovery and no inference API key reuse.",
+			adminOfficialOriginsHint: "Management keys are only sent to official origins: {origins}. Other addresses fall back to the default official host.",
+			adminEffectiveEndpoint: "Requests are sent to: {baseUrl}",
+			adminWarningGeneric: "Management credentials are privileged; use a dedicated credential. Auto mode never uses this key.",
+			userIdLabel: "User ID",
+			userIdRequired: "Enter the site numeric user ID (digits only) to read the account wallet.",
+			userIdPlaceholder: "Numeric user ID on the site",
+			userIdHint: "Numeric user ID of your New API account (shown in site user settings), paired with the access token above.",
+			userIdInvalid: "User ID must be digits only (1–20 characters).",
 			adminKeyRefRequired: "Enter a dedicated Admin credential name and save settings before pasting the Admin Key.",
-			adminCredentialHint: "Admin Keys are written immediately to the DSH credential store, outside the settings draft. Reset does not undo key changes.",
+			adminCredentialHint: "The credential is written immediately to the DSH credential store, outside the settings draft. Reset does not undo key changes.",
 			modeAccount: "Account balance",
 			accountConnected: "Connected to the Harness account",
 			accountSignInRequired: "Sign in through Harness account settings",
@@ -2418,6 +2732,8 @@ window.__ModuleLoader__.load({
 			tipUpdated: "Last successful update {age} ago",
 			tipResets: "Resets at {time}",
 			tipBalanceSplit: "Granted {granted} · Topped up {toppedUp}",
+			tokenUsageLabel: "Used {amount}",
+			tipTokenUsageUnlimited: "This API key has no quota cap, so no finite balance exists; showing cumulative spend. Use access-token mode for the account wallet balance.",
 			tipMore: "Hover for details",
 			organizationSpend: "Organization {month} spend {amount}",
 			spendNoData: "No data",
@@ -2431,7 +2747,8 @@ window.__ModuleLoader__.load({
 			"window.30d": "30d",
 			"window.month": "Monthly total",
 			"window.month-code": "Monthly code",
-			"window.free-day": "Free requests"
+			"window.free-day": "Free requests",
+			"window.credits": "Credits"
 		};
 		// src/client/remote.ts
 		/**
@@ -2626,6 +2943,7 @@ window.__ModuleLoader__.load({
 							status: "ready",
 							catalog: result.value.sources,
 							endpointHints: result.value.endpointHints ?? {},
+							keyEnvs: result.value.keyEnvs ?? {},
 							snapshots: result.value.snapshots,
 							checkedAt: result.value.checkedAt,
 							error: void 0

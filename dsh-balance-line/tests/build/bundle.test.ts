@@ -5,6 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { loadBrowserFace, realRegistry, shellModuleTable } from '../support/browser-face.mjs'
+import { resolvedKey } from '../support/instance-keys.ts'
 
 /**
  * Guards the *shipped* artifacts. The bundles are committed because
@@ -178,7 +179,7 @@ test('the built host bundle wires up and reads a balance through a fake host', a
 
   assert.deepEqual(urls, ['https://api.deepseek.com/user/balance'])
   assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 66.28, currency: 'CNY' }])
-  assert.equal(state.sources.length, 8)
+  assert.equal(state.sources.length, 13)
   assert.equal(provided.get('balanceLine'), service)
   const builtBinding = (service as unknown as { typertRemote?: { service: unknown; serviceKey: string; namespace: string } })
     .typertRemote
@@ -324,10 +325,11 @@ test('shipped Admin Costs pagination and codec preserve spend, zero and no-data 
     })
     const state = await service.getState(false)
     const wire = contract.invocations.find((entry: { method: string }) => entry.method === 'getState').result.schema.parse(state)
-    assert.equal(wire.snapshots['openai:admin'].mode, 'admin')
-    assert.deepEqual(wire.snapshots['openai:admin'].currentMonthSpend, { amount, currency: 'USD', scope: 'organization', monthStart, monthEnd })
-    assert.deepEqual(wire.snapshots['openai:admin'].balances, [])
-    assert.deepEqual(wire.snapshots['openai:admin'].windows, [])
+    const adminKey = resolvedKey('openai', { openai: { mode: 'admin', sourceId: 'openai', adminKeyRef: 'MANUAL_ADMIN', apiKeyRef: 'INFERENCE', baseUrl: 'https://gateway.example' } })
+    assert.equal(wire.snapshots[adminKey].mode, 'admin')
+    assert.deepEqual(wire.snapshots[adminKey].currentMonthSpend, { amount, currency: 'USD', scope: 'organization', monthStart, monthEnd })
+    assert.deepEqual(wire.snapshots[adminKey].balances, [])
+    assert.deepEqual(wire.snapshots[adminKey].windows, [])
     assert.deepEqual(refs, ['MANUAL_ADMIN'])
     assert.equal(requests.length, 2)
     assert.equal(requests[0]?.searchParams.get('start_time'), String(monthStart / 1000))
@@ -372,10 +374,11 @@ test('shipped Admin Costs today survives the captured cutoff regression through 
   })
   const state = await service.getState(false)
   const wire = contract.invocations.find((entry: { method: string }) => entry.method === 'getState').result.schema.parse(state)
-  const snapshot = wire.snapshots['openai:admin']
+  const adminKey = resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'MANUAL_ADMIN' } })
+  const snapshot = wire.snapshots[adminKey]
   assert.equal(snapshot.currentMonthSpend.amount, 50.174514)
   assert.equal(snapshot.error, undefined)
-  const segments = describeStatus({ sourceLabel: 'OpenAI', status: { kind: 'ready', key: 'openai:admin', sourceId: 'openai', mode: 'admin' }, snapshot, display: DEFAULT_CONFIG.display, now })
+  const segments = describeStatus({ sourceLabel: 'OpenAI', status: { kind: 'ready', key: adminKey, sourceId: 'openai', mode: 'admin' }, snapshot, display: DEFAULT_CONFIG.display, now })
   assert.equal(segments.find(segment => segment.kind === 'spend')?.amount, '$50.17')
   assert.equal(requests.length, 1)
   assert.equal(requests[0]?.searchParams.get('start_time'), '1793491200')

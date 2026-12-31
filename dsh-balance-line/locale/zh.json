@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "余额栏",
-    "description": "在输入框上方显示供应商余额或 Coding Plan 额度：DeepSeek、z.ai/GLM、Kimi/Moonshot、OpenCode Zen Go、Sub2API、OpenAI（Admin 消费）、火山引擎与 OpenRouter。"
+    "description": "在输入框上方显示供应商余额、API Key 额度或 Coding Plan 套餐额度：DeepSeek、z.ai/GLM、Kimi/Moonshot、OpenCode Zen Go、Sub2API、New API、OpenAI（Admin 消费）、火山引擎、OpenRouter、SiliconFlow、MiniMax、StepFun 与小米 MiMo。"
   }
 }

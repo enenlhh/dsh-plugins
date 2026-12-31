@@ -9,8 +9,8 @@ import type { CredentialsRemoteLike, SettingsScopeLike, Translate } from './cont
 import type { CredentialCandidate, CredentialDescription } from '../shared/rpc.ts'
 import { normalizeConfig, type ProviderMode, type BalanceLineConfig } from '../shared/config.ts'
 import type { SourceCatalog } from '../shared/display.ts'
-import type { UsageMode } from '../shared/types.ts'
 import { resolveProvider } from '../shared/providers.ts'
+import { modeLabelFor } from './status-text.ts'
 
 export interface SettingsSectionProps {
   t: Translate
@@ -61,19 +61,7 @@ const CONTROLS = { display: 'flex', alignItems: 'center', gap: '2px', flexShrink
 
 /** Models are listed for orientation only, so the line stays short. */
 const MAX_MODELS_SHOWN = 6
-
-function modeLabel(mode: ProviderMode, t: Translate): string {
-  if (mode === 'account') return t('modeAccount')
-  if (mode === 'api') return t('modeApi')
-  if (mode === 'admin') return t('modeAdmin')
-  if (mode === 'coding-plan') return t('modeCodingPlan')
-  if (mode === 'hidden') return t('modeHidden')
-  return t('modeAuto')
-}
-
-function windowModeLabel(mode: UsageMode, t: Translate): string {
-  return modeLabel(mode, t)
-}
+const USER_ID_PATTERN = /^\d{1,20}$/
 
 // DSH CredentialRef names are POSIX shell identifiers, not free-form labels.
 function invalidCredentialRef(ref: string | undefined): boolean {
@@ -135,6 +123,8 @@ function CredentialPanel(props: {
   secret?: boolean
   /** First half of a signed pair, labelled Access Key ID rather than API key. */
   accessKey?: boolean
+  /** Overrides the label shown for the secret panel (e.g. New API access token). */
+  customLabel?: string
   description: CredentialDescription | undefined
   credentials: CredentialsRemoteLike | undefined
   routeChanged: boolean
@@ -203,7 +193,7 @@ function CredentialPanel(props: {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
       <div style={ROW}>
-        <span style={MUTED}>{t(props.secret === true ? 'secretCredential' : props.accessKey === true ? 'accessKeyCredential' : props.admin === true ? 'adminCredential' : 'credential')}</span>
+        <span style={MUTED}>{props.customLabel ?? t(props.secret === true ? 'secretCredential' : props.accessKey === true ? 'accessKeyCredential' : props.admin === true ? 'adminCredential' : 'credential')}</span>
         {(candidates.length === 0
           ? props.refs.map((ref): CredentialCandidate => ({ ref, configured: false }))
           : candidates
@@ -226,7 +216,7 @@ function CredentialPanel(props: {
           value={draft}
           disabled={pending || props.routeChanged || !writable || props.credentials === undefined}
           placeholder={t('credentialPlaceholder')}
-          aria-label={t(props.secret === true ? 'secretCredential' : props.accessKey === true ? 'accessKeyCredential' : props.admin === true ? 'adminCredential' : 'credential')}
+          aria-label={props.customLabel ?? t(props.secret === true ? 'secretCredential' : props.accessKey === true ? 'accessKeyCredential' : props.admin === true ? 'adminCredential' : 'credential')}
           onChange={event => { if (!pending && !props.routeChanged && writable) setDraft({ ref: configuredRef, value: (event.target as HTMLInputElement).value }) }}
           style={{ maxWidth: '280px' }}
         />
@@ -259,7 +249,7 @@ function resolutionLabel(row: ProviderRow, catalog: SourceCatalog, t: Translate)
     return t('modeUnsupported')
   }
   const sourceLabel = catalog.find(entry => entry.id === resolution.sourceId)?.displayName ?? resolution.sourceId
-  const target = `${sourceLabel} · ${windowModeLabel(resolution.mode, t)}`
+  const target = `${sourceLabel} · ${modeLabelFor(resolution.sourceId, resolution.mode, t)}`
   return resolution.reason === 'auto' ? t('detectedAs', { target }) : t('showsAs', { target })
 }
 
@@ -296,6 +286,10 @@ function ProviderCard(props: {
 
   const accountMode = row.resolution.mode === 'account'
   const adminMode = row.selected === 'admin'
+  const labelSourceId = row.resolution.sourceId ?? entry?.sourceId
+  const userIdInvalid = adminMode && resolvedSource?.adminRequiresUserId === true &&
+    entry?.userId !== undefined && entry.userId !== '' && !USER_ID_PATTERN.test(entry.userId)
+  const adminWarningKey = labelSourceId === 'newapi' ? 'adminWarningNewApi' : labelSourceId === 'minimax' ? 'adminWarningMiniMax' : labelSourceId === 'openai' || labelSourceId === undefined ? 'adminWarning' : 'adminWarningGeneric'
   const modelNames = row.models.map(model => model.name)
   const listed = modelNames.slice(0, MAX_MODELS_SHOWN).join(' · ')
   const suffix = modelNames.length > MAX_MODELS_SHOWN ? ', …' : ''
@@ -332,8 +326,8 @@ function ProviderCard(props: {
             }}
             style={{ width: 'min(34vw, 150px)' }}
           >
-            {row.modes.includes(row.selected) ? null : <option value={row.selected} disabled>{modeLabel(row.selected, t)} — {t('modeUnsupported')}</option>}
-            {row.modes.map(mode => <option key={mode} value={mode}>{modeLabel(mode, t)}</option>)}
+            {row.modes.includes(row.selected) ? null : <option value={row.selected} disabled>{modeLabelFor(labelSourceId, row.selected, t)} — {t('modeUnsupported')}</option>}
+            {row.modes.map(mode => <option key={mode} value={mode}>{modeLabelFor(labelSourceId, mode, t)}</option>)}
           </select>
         </span>
       </div>
@@ -380,7 +374,30 @@ function ProviderCard(props: {
           </div>
 
           {adminMode ? (<>
-            <span style={MUTED}>{t('adminWarning')}</span>
+            <span style={MUTED}>{t(adminWarningKey)}</span>
+            {resolvedSource?.adminEditableBaseUrl === true ? (
+              <div style={ROW}>
+                <span style={MUTED}>{t('baseUrl')}</span>
+                <DraftInput
+                  resetKey={props.resetKey}
+                  disabled={props.disabled}
+                  value={entry?.baseUrl ?? ''}
+                  label={t('baseUrl')}
+                  placeholder={row.resolution.baseUrl ?? resolvedSource.defaultBaseUrl.admin ?? t('baseUrlPlaceholder')}
+                  width="320px"
+                  onCommit={value => {
+                    if (value === '') props.onClearField(['providers', row.provider, 'baseUrl'])
+                    else props.onField(['providers', row.provider, 'baseUrl'], value)
+                  }}
+                />
+                {row.resolution.baseUrl !== undefined ? (
+                  <span style={MUTED}>{t('adminEffectiveEndpoint', { baseUrl: row.resolution.baseUrl })}</span>
+                ) : null}
+              </div>
+            ) : null}
+            {resolvedSource?.adminOfficialOrigins !== undefined && resolvedSource.adminOfficialOrigins.length > 0 ? (
+              <span style={MUTED}>{t('adminOfficialOriginsHint', { origins: resolvedSource.adminOfficialOrigins.join(' / ') })}</span>
+            ) : null}
             <div style={ROW}>
               <span style={MUTED}>{t('adminKeyRef')}</span>
               <DraftInput
@@ -396,11 +413,31 @@ function ProviderCard(props: {
                 }}
               />
             </div>
-            <span style={MUTED}>{t('adminKeyRefHint')}</span>
+            <span style={MUTED}>{t(labelSourceId === 'openai' || labelSourceId === undefined ? 'adminKeyRefHint' : 'adminKeyRefHintGeneric')}</span>
+            {resolvedSource?.adminRequiresUserId === true ? (<>
+              <div style={ROW}>
+                <span style={MUTED}>{t('userIdLabel')}</span>
+                <DraftInput
+                  resetKey={props.resetKey}
+                  disabled={props.disabled}
+                  value={entry?.userId ?? ''}
+                  invalid={userIdInvalid}
+                  label={t('userIdLabel')}
+                  placeholder={t('userIdPlaceholder')}
+                  width="220px"
+                  onCommit={value => {
+                    if (value === '') props.onClearField(['providers', row.provider, 'userId'])
+                    else props.onField(['providers', row.provider, 'userId'], value)
+                  }}
+                />
+              </div>
+              <span style={MUTED}>{userIdInvalid ? t('userIdInvalid') : entry?.userId === undefined ? t('userIdRequired') : t('userIdHint')}</span>
+            </>) : null}
             {entry?.adminKeyRef === undefined ? <span role="status" style={MUTED}>{t('adminKeyRefRequired')}</span> : (
               <CredentialPanel
                 t={t}
                 admin
+                customLabel={labelSourceId === 'newapi' ? t('accessTokenCredential') : undefined}
                 refs={[entry.adminKeyRef]}
                 refOverride={entry.adminKeyRef}
                 description={props.description}
@@ -531,17 +568,32 @@ export function SettingsSection(props: SettingsSectionProps) {
   const disabled = draft.pending || !snapshot.writable || snapshot.status !== 'ready' || snapshot.revision === undefined
   const routing = (config: BalanceLineConfig, provider: string) => {
     const entry = config.providers[provider]
-    const target = resolveProvider({ provider, config, catalog: state.catalog, endpointHint: state.endpointHints?.[provider] })
+    const target = resolveProvider({
+      provider, config, catalog: state.catalog, endpointHint: state.endpointHints?.[provider],
+      ...(state.keyEnvs?.[provider] === undefined ? {} : { ownerKeyEnv: state.keyEnvs[provider] }),
+    })
     return JSON.stringify([entry?.mode ?? 'auto', entry?.sourceId, entry?.baseUrl, entry?.apiKeyRef, entry?.secretKeyRef, entry?.adminKeyRef,
-      target.sourceId, target.mode, target.baseUrl, target.apiKeyRef, target.secretKeyRef])
+      entry?.userId, target.key, target.sourceId, target.mode, target.baseUrl, target.apiKeyRef, target.secretKeyRef, target.userId])
   }
   const rows = buildProviderRows({
-    models: state.models, config, catalog: state.catalog, registry: state.modelRegistry, endpointHints: state.endpointHints,
+    models: state.models, config, catalog: state.catalog, registry: state.modelRegistry, endpointHints: state.endpointHints, keyEnvs: state.keyEnvs,
   })
 
-  const invalidRefs = rows.some(row => invalidCredentialRef(
-    row.selected === 'admin' ? config.providers[row.provider]?.adminKeyRef : row.resolution.apiKeyRef,
-  ) || invalidCredentialRef(config.providers[row.provider]?.secretKeyRef))
+  const invalidUserIds = rows.some(row => {
+    // Only validate `userId` where its input is actually rendered; otherwise an
+    // off-mode leftover draft would block Save with no visible field to fix it.
+    if (row.selected !== 'admin') return false
+    const sourceId = row.resolution.sourceId ?? config.providers[row.provider]?.sourceId
+    const sourceEntry = sourceId === undefined ? undefined : state.catalog.find(candidate => candidate.id === sourceId)
+    if (sourceEntry?.adminRequiresUserId !== true) return false
+    const userId = config.providers[row.provider]?.userId
+    return userId !== undefined && userId !== '' && !USER_ID_PATTERN.test(userId)
+  })
+  const invalidRefs = invalidUserIds || rows.some(row => {
+    const entry = config.providers[row.provider]
+    return invalidCredentialRef(row.selected === 'admin' ? entry?.adminKeyRef : row.resolution.apiKeyRef)
+      || invalidCredentialRef(entry?.secretKeyRef)
+  })
 
   const write = (path: string[], value: unknown) => draft.stage([{ op: 'set', path, value }])
   const clear = (path: string[]) => draft.stage([{ op: 'unset', path }])
@@ -652,7 +704,7 @@ export function SettingsSection(props: SettingsSectionProps) {
           <Button size="sm" variant="ghost" disabled={draft.pending || !draft.dirty} onClick={draft.reset}>{t('settingsReset')}</Button>
           <span style={MUTED}>{t(!snapshot.writable ? 'settingsReadOnly' : draft.dirty ? 'settingsDirty' : 'settingsPristine')}</span>
         </div>
-        {invalidRefs ? <span role="alert" style={MUTED}>{t('credentialRefInvalid')}</span> : null}
+        {invalidRefs ? <span role="alert" style={MUTED}>{t(invalidUserIds ? 'userIdInvalid' : 'credentialRefInvalid')}</span> : null}
         {draft.stale ? <span role="status" style={MUTED}>{t('settingsStale')}</span> : null}
         {draft.error === undefined ? null : <span role="alert" style={{ ...MUTED, color: 'var(--dsw-alias-state-error-primary)' }}>{t('settingsFailed', { message: draft.error })}</span>}
       </footer>

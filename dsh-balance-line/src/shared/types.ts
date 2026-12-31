@@ -37,6 +37,14 @@ export interface QuotaWindow {
 export interface UsageReading {
   balances: BalanceAmount[]
   windows: QuotaWindow[]
+  /**
+   * Reported spend for an account/key scope that has no finite balance to show
+   * (e.g. an API key whose quota cap is unlimited). Never a wallet balance.
+   */
+  tokenUsage?: {
+    amount: number
+    currency: string
+  }
   /** Reported organization spend, NOT a balance, budget, or quota. */
   currentMonthSpend?: {
     /** Null means a complete report contained no cost rows; explicit zero is 0. */

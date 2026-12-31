@@ -2,7 +2,7 @@
 
 [中文](./README.md) | **English**
 
-Shows account **balances**, **coding-plan quota**, or explicitly enabled **OpenAI organization month-to-date spend** above the composer in [DSH (DeepSeek Harness)](https://github.com/deepseek-ai/deepseek-harness). Sources: DeepSeek (API key and account sign-in), OpenRouter, Volcengine, z.ai / GLM, Kimi / Moonshot, OpenCode Zen Go, Sub2API and OpenAI (Admin).
+Shows account **balances**, **API-key quotas**, **coding-plan quota**, or explicitly enabled **management-credential readings** (OpenAI organization month-to-date spend, MiniMax pay-as-you-go balance, New API account wallet) above the composer in [DSH (DeepSeek Harness)](https://github.com/deepseek-ai/deepseek-harness). Ships 13 data sources: DeepSeek (API key and account sign-in), z.ai / GLM, Kimi / Moonshot, OpenCode Zen Go, Sub2API, New API, OpenAI, Volcengine, OpenRouter, SiliconFlow, MiniMax, StepFun and Xiaomi MiMo; the New API source works with compatible New API deployments.
 
 ## Features
 
@@ -11,6 +11,7 @@ Shows account **balances**, **coding-plan quota**, or explicitly enabled **OpenA
 - Volcengine account balance (`AvailableBalance` and cash split), with default refs, environment variables, or separate AK/SK ref overrides.
 - OpenRouter account credits balance (`total_credits − total_usage`, USD, a negative remainder is shown as-is) and daily free-model requests (used/limit, reset at 00:00 UTC); auto-detected from an `openrouter` route id or an `openrouter.ai` endpoint.
 - Opt-in OpenAI Admin mode for organization-level USD spend reported so far in the current UTC month (not a balance; never chosen by Auto).
+- New API reads either the current inference key's allowance (or its spend when uncapped) or the site account wallet via access token + user ID (calibrated by the site's `quota_per_unit` and currency rate). Targets are isolated per account instance, so different gateways or keys never overwrite each other's readings.
 - Credential boundary: automatic discovery reads only the owner provider's declared credential at the same origin; built-in default ref names are never sent to custom origins, and signed sources use only their declared key pairs.
 - Request safety: every balance request rejects redirects and caps response bodies at 1 MiB; error details never echo response-body fragments, server messages or key fragments.
 - Keeps the last successful reading marked stale with age and reason when a refresh fails for the same identity; RPC transport errors are also shown explicitly.
@@ -70,8 +71,8 @@ See the [changelog](./CHANGELOG.md) for version history and [troubleshooting](ht
 ## Quick start
 
 1. Open **Plugins → Balance Line → Configuration** (the plugin row configuration view).
-2. Each provider has a row with a mode dropdown: “Auto”, supported balance / account balance / Coding Plan mode, or Hidden. Detected source and status appear inline; models and advanced overrides sit under “Advanced”.
-3. Self-hosted Sub2API: explicitly choose `Sub2API` in Advanced → Source and reuse the provider endpoint or enter an instance URL. Unknown custom gateways are not polled as Sub2API automatically (most relays do not implement `/v1/usage`); select a source manually when Auto cannot identify one.
+2. Each provider has a row with a mode dropdown: “Auto”, a specific mode offered by that source (API key balance / API key quota / Coding Plan / management-key modes), or Hidden. Detected source and status appear inline; models and advanced overrides sit under “Advanced”.
+3. Self-hosted Sub2API or New API relays: explicitly choose `Sub2API` or `New API` in Advanced → Source and reuse the provider endpoint or enter an instance URL. Unknown custom gateways are never auto-polled as Sub2API or New API; select a source manually when Auto reports no available source. Route ids containing `sub2api` or `newapi` suggest the matching source automatically.
 4. Changes to mode, order, source, endpoint, credential ref, refresh or display options take effect when you click **Save settings**. **Reset** loads the last saved configuration; leaving the page discards the draft. Unsaved drafts never change the status line.
 5. “Refresh now” queries **saved** settings without saving the draft. Errors appear inline and in the hover tooltip.
 
@@ -88,10 +89,15 @@ See the [changelog](./CHANGELOG.md) for version history and [troubleshooting](ht
 | OpenRouter | Account credits remaining (USD, may be negative); daily free-model requests used/limit (reset at 00:00 UTC) | — | `OPENROUTER_API_KEY` (reuses the DSH provider credential) |
 | Volcengine | Account balance (`AvailableBalance` / `CashBalance`), balance only | — | Console AK/SK: `VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY` (override via `apiKeyRef` / `secretKeyRef`) |
 | OpenAI official | Normal key has no balance endpoint; explicit Admin shows organization month-to-date USD spend (not a balance) | — | Dedicated manual `adminKeyRef`; Auto never reads a key |
-| z.ai / GLM | — | 5h / 7d used % | `ZAI_API_KEY` etc. |
+| z.ai / GLM | Available balance (`api` mode, `availableBalance`) | 5h / 7d used % (default Auto mode) | `ZAI_API_KEY` etc. |
 | Kimi / Moonshot | CNY balance | Kimi Code subscription windows | `MOONSHOT_API_KEY` / `KIMI_CODING_API_KEY` |
 | OpenCode Zen Go | — | 5h / 7d / 30d used % | `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` |
 | Sub2API | Balance or key quota | Instance-dependent (e.g. 5h / 1d / 7d / 30d) | `SUB2API_API_KEY` and instance URL (route id or explicit source) |
+| New API | “API key quota” shows current key allowance remaining (or cumulative spend when uncapped); “Account balance (access token)” shows site wallet balance (CNY/USD per site) | — | Key mode reuses inference key; wallet mode uses explicit `adminKeyRef` (access token) + numeric `userId`, instance URL required for both |
+| SiliconFlow | Total account balance (CNY on `.cn` / USD on `.com`) | — | `SILICONFLOW_API_KEY` (reuses inference key) |
+| MiniMax | Pay-as-you-go account balance (console Admin Key required) | Coding Plan 5h / 7d used % (`sk-api-` keys are refused in plan mode) | Plan uses `MINIMAX_API_KEY`; pay-as-you-go uses explicit `adminKeyRef` (Admin Key) |
+| StepFun | Account balance (with cash / voucher split) | Step Plan 5h / 7d or credit-bucket (`credits`) windows | `STEPFUN_API_KEY` (reuses inference key) |
+| Xiaomi MiMo | Pay-as-you-go available balance (fixed official host) | Token Plan credits window (fixed `token-plan-cn.xiaomimimo.com`) | `MIMO_API_KEY` / `MIMO_TOKEN_PLAN_API_KEY` (or route id / endpoint auto-detection) |
 
 **DeepSeek sign-in vs API key**: `deepseek-account` reads through the Harness account service and never falls back to `DEEPSEEK_API_KEY`; `deepseek-official` reads API key balance. Their caches are independent.
 
@@ -100,6 +106,13 @@ See the [changelog](./CHANGELOG.md) for version history and [troubleshooting](ht
 1. An organization owner creates a dedicated key in [Admin keys](https://platform.openai.com/settings/organization/admin-keys) with minimal read-only Usage permission.
 2. Select “Organization spend (Admin Key)” on the provider row, enter a dedicated `adminKeyRef` and save settings, then save the key.
 3. Data comes from the official Costs API (fixed `https://api.openai.com/v1/organization/costs`, redirects rejected): **organization-wide USD spend reported so far in the current UTC month** — not a balance, not current project/session spend, and not a final invoice; reporting can lag.
+
+**New API's two modes measure different things**:
+- A `sk-` inference key in New API can have its own quota cap or be “unlimited” against the account wallet. “API key quota” (`api`) reads **this key's allowance** using the inference key: remaining USD when capped, or `Used $X` (with an explanatory tooltip) when uncapped — it never presents it as the account wallet balance.
+- “Account balance (access token)” (`admin`) requires a system access token from the New API site's user settings and your **numeric user ID** (digits only, not your username). Enter `adminKeyRef` (e.g. `MY_RELAY_TOKEN`) and User ID in Advanced, save settings, then paste and save the token. Before reading `/api/user/self`, the plugin calls the site's public `/api/status` to read `quota_per_unit` and currency/exchange rate so CNY sites are not mislabelled as USD.
+- New API is never auto-applied to unknown gateways; pick `New API` under Advanced → Source (or use a route id containing `newapi`).
+
+**MiniMax plans vs pay-as-you-go**: `coding-plan` expects a plan key (`sk-cp-`) and refuses pay-as-you-go keys (`sk-api-` prefix) before sending any request, because the plan endpoint answers pay-as-you-go keys with a misleading “100% remaining” window. Pay-as-you-go balance needs a dedicated console Admin Key in “Balance (Admin Key)” mode with its own `adminKeyRef`; this Admin key is only ever sent to official MiniMax origins (`api.minimax.cn` or `api.minimax.io`), never to third-party gateways.
 
 **Credential ownership and custom-origin boundary**: automatic credential discovery reads only the owner provider's declared `apiKeyEnv` at the matching origin and never aggregates keys from other routes of the same source. When a provider points at a custom origin (not an official default/mirror origin), only an explicit `apiKeyRef` (or the owner's own declared ref matching that origin) is used — built-in default env names such as `DEEPSEEK_API_KEY` are never sent to custom origins. Signed sources use only their declared AK/SK refs and never treat an inference key such as `VOLCES_API_KEY` as an Access Key.
 
@@ -128,7 +141,7 @@ The plugin sends only normalized readings, candidate ref names and credential st
 
 ## Known limitations
 
-- **Account scope**: one target per `source+mode`, owned by the first matching provider; concurrent multi-account display for the same source is not supported.
+- **Account scope**: targets and caches are isolated per **account instance** — providers resolving to the same source, mode, effective origin and credential origin merge into one target; different gateway origins or explicit credential refs get distinct instance targets. The status line shows only the instance belonging to the current model's provider, not several accounts side by side.
 - **Endpoints**: non-loopback `http://` custom gateways send Bearer credentials over plaintext HTTP (acceptable only on trusted local networks; use HTTPS on public endpoints).
 - **Unverified live checks**: live Volcengine balance verification against your own console, OpenAI Admin organization totals reconciliation, and certain monthly/regional account checks remain for users to confirm (see [backlog](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)).
 - No historical ledger, per-turn cost attribution, or click-to-open-settings on the status line.
@@ -152,4 +165,4 @@ Further reading: [development guide](https://github.com/enenlhh/dsh-plugins/blob
 
 ## Credits and license
 
-Released under the [MIT license](./LICENSE). Early code derives from [takboo/dsh-usage-state](https://github.com/takboo/dsh-usage-state) (takboo, MIT); the MIT license permits modification and redistribution, and the original copyright notice is retained in `LICENSE`. Data-source behavior was informed by [dsh-cost-meter](https://github.com/Han-1413141/dsh-cost-meter) (Han-1413141, MIT). Host capabilities (settings, credentials, RPC, slots, theme tokens) come from DSH; UI controls are plugin-owned. Report issues to this repository's [Issues](https://github.com/enenlhh/dsh-plugins/issues).
+Released under the [MIT license](./LICENSE). Early code derives from [takboo/dsh-usage-state](https://github.com/takboo/dsh-usage-state) (takboo, MIT); the MIT license permits modification and redistribution, and the original copyright notice is retained in `LICENSE`. Data-source behavior was informed by [dsh-cost-meter](https://github.com/Han-1413141/dsh-cost-meter) (Han-1413141, MIT) and [pi-new-api-balance](https://github.com/q107580018/pi-new-api-balance) (mr_qiu_2026, MIT; New API `quota_per_unit`/currency calibration and unlimited-cap sentinel handling). Host capabilities (settings, credentials, RPC, slots, theme tokens) come from DSH; UI controls are plugin-owned. Report issues to this repository's [Issues](https://github.com/enenlhh/dsh-plugins/issues).

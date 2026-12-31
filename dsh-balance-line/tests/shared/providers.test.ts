@@ -9,6 +9,7 @@ const CATALOG: SourceCatalog = [
   {
     id: 'kimi', displayName: 'Kimi / Moonshot', modes: ['api', 'coding-plan'], requiresBaseUrl: false,
     defaultBaseUrl: { api: 'https://api.moonshot.cn', 'coding-plan': 'https://api.kimi.com' },
+    officialOrigins: { api: ['https://api.moonshot.cn', 'https://api.moonshot.ai'], 'coding-plan': ['https://api.kimi.com', 'https://api.kimi.ai'] },
     credentialRefs: { api: ['MOONSHOT_API_KEY'], 'coding-plan': ['KIMI_CODING_API_KEY'] },
   },
   {
@@ -25,6 +26,7 @@ const CATALOG: SourceCatalog = [
     modes: ['coding-plan'],
     requiresBaseUrl: false,
     defaultBaseUrl: { 'coding-plan': 'https://api.z.ai' },
+    officialOrigins: { 'coding-plan': ['https://api.z.ai', 'https://open.bigmodel.cn'] },
     credentialRefs: { 'coding-plan': ['ZAI_API_KEY'] },
   },
   {
@@ -97,7 +99,9 @@ test('an explicit choice is reported as configured and keeps its overrides', () 
     providers: { 'my-glm': { mode: 'coding-plan', sourceId: 'zai', baseUrl: 'https://open.bigmodel.cn', apiKeyRef: 'GLM_KEY' } },
   })
 
-  assert.deepEqual(resolveProvider({ provider: 'my-glm', config, catalog: CATALOG }), {
+  const resolved = resolveProvider({ provider: 'my-glm', config, catalog: CATALOG })
+  const { key, ...rest } = resolved
+  assert.deepEqual(rest, {
     provider: 'my-glm',
     sourceId: 'zai',
     mode: 'coding-plan',
@@ -105,8 +109,10 @@ test('an explicit choice is reported as configured and keeps its overrides', () 
     baseUrl: 'https://open.bigmodel.cn',
     baseUrlPinned: true,
     apiKeyRef: 'GLM_KEY',
-    key: 'zai:coding-plan',
   })
+  assert.match(key ?? '', /^zai:coding-plan:[0-9a-f]{16}$/)
+  // Same origin + same explicit credential ref resolves to the same instance key.
+  assert.equal(key, resolveProvider({ provider: 'my-glm', config, catalog: CATALOG }).key)
 })
 
 test('the endpoint declared by the provider picks the data source and is used for real', () => {
@@ -201,7 +207,7 @@ test('a self-hosted source stays dormant until it has an endpoint', () => {
 
   const configured = configWith({ providers: { sub2api: { mode: 'api', sourceId: 'sub2api', baseUrl: 'https://gw.example.com' } } })
   const resolved = resolveProvider({ provider: 'sub2api', config: configured, catalog: CATALOG })
-  assert.equal(resolved.key, 'sub2api:api')
+  assert.match(resolved.key ?? '', /^sub2api:api:[0-9a-f]{16}$/)
   assert.equal(resolved.reason, 'configured')
 })
 

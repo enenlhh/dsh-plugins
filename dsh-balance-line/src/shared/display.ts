@@ -18,6 +18,16 @@ export interface SourceCatalogEntry {
   requiresBaseUrl: boolean
   /** True when the source always calls its fixed official endpoint and ignores endpoint overrides. */
   fixedBaseUrl?: boolean
+  /** Origins the source treats as its own official default/mirror endpoints per mode. */
+  officialOrigins?: Partial<Record<UsageMode, string[]>>
+  /** Admin mode may read/edit a base URL (false/omitted means it always uses `defaultBaseUrl.admin`). */
+  adminEditableBaseUrl?: boolean
+  /** When `adminEditableBaseUrl` is set with these origins, Admin reads never leave this official allowlist. */
+  adminOfficialOrigins?: string[]
+  /** Official origin aliases mapped to an allowlisted Admin origin (e.g. domestic API host alias -> billing host). */
+  adminOriginMap?: Record<string, string>
+  /** Admin mode also needs a numeric user ID (`ProviderConfigEntry.userId`), e.g. New API. */
+  adminRequiresUserId?: boolean
   defaultBaseUrl: Partial<Record<UsageMode, string>>
   credentialRefs: Partial<Record<UsageMode, string[]>>
   /** Second half of a signed credential pair, keyed by mode. */
@@ -60,6 +70,7 @@ export type StatusSegment =
       errorDetail?: string
     }
   | { kind: 'balance'; amount: string; currency: string; granted?: number; toppedUp?: number }
+  | { kind: 'usage'; amount: string; currency: string }
   | { kind: 'spend'; amount: string | null; currency: 'USD'; scope: 'organization'; monthStart: number; monthEnd: number }
   | {
       kind: 'window'
@@ -178,7 +189,7 @@ export function describeStatus(input: StatusInput): StatusSegment[] {
 
   if (snapshot === undefined) return [label, { kind: 'state', state: 'loading' }]
 
-  if (snapshot.balances.length === 0 && snapshot.windows.length === 0 && snapshot.currentMonthSpend === undefined) {
+  if (snapshot.balances.length === 0 && snapshot.windows.length === 0 && snapshot.currentMonthSpend === undefined && snapshot.tokenUsage === undefined) {
     return [
       label,
       snapshot.error === undefined
@@ -207,6 +218,13 @@ export function describeStatus(input: StatusInput): StatusSegment[] {
       currency: balance.currency,
       ...(balance.granted === undefined ? {} : { granted: balance.granted }),
       ...(balance.toppedUp === undefined ? {} : { toppedUp: balance.toppedUp }),
+    })
+  }
+  if (snapshot.balances.length === 0 && snapshot.tokenUsage !== undefined) {
+    segments.push({
+      kind: 'usage',
+      amount: formatBalance({ amount: snapshot.tokenUsage.amount, currency: snapshot.tokenUsage.currency }),
+      currency: snapshot.tokenUsage.currency,
     })
   }
   for (const window of snapshot.windows) {

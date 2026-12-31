@@ -21,6 +21,7 @@ export interface BalanceLineServiceDeps {
   targets(): UsageTarget[]
   catalog(): SourceCatalog
   endpointHints?(): Record<string, string>
+  keyEnvs?(): Record<string, string>
   describe(target: UsageTarget): Promise<CredentialDescription>
   now(): number
 }
@@ -49,10 +50,12 @@ export class BalanceLineService {
     const options = force === true ? { force: true } : { onlyIfMissing: true }
     await Promise.allSettled(this.deps.targets().map(target => this.deps.store.refresh(target.key, options)))
 
+    const keyEnvs = this.deps.keyEnvs?.()
     return {
       sources: this.deps.catalog(),
       snapshots: this.deps.store.snapshots(),
       ...(this.deps.endpointHints === undefined ? {} : { endpointHints: this.deps.endpointHints() }),
+      ...(keyEnvs === undefined || Object.keys(keyEnvs).length === 0 ? {} : { keyEnvs }),
       checkedAt: this.deps.now(),
     }
   }

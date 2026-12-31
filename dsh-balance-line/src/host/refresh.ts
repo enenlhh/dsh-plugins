@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 
 import type { ResolvedSecret } from './credentials.ts'
-import type { SnapshotError, UsageReading, UsageSnapshot } from '../shared/types.ts'
+import type { SnapshotError, UsageMode, UsageReading, UsageSnapshot } from '../shared/types.ts'
 import type { UsageSource } from './sources/types.ts'
 import { SourceError } from './sources/types.ts'
 import type { UsageTarget } from './targets.ts'
@@ -66,9 +66,20 @@ function toSnapshotError(error: unknown, secrets?: readonly (string | undefined)
 
 function targetSignature(target: UsageTarget | undefined, now: number): string {
   return JSON.stringify(target === undefined ? null : [
-    target.key, target.sourceId, target.provider, target.mode, target.baseUrl, target.baseUrlPinned === true, target.apiKeyRef, target.preferredRefs,
-    target.mode === 'admin' ? utcMonthStart(now) : undefined,
+    target.key, target.sourceId, target.provider, target.mode, target.baseUrl, target.baseUrlPinned === true, target.apiKeyRef, target.secretKeyRef, target.preferredRefs, target.userId,
+    // Only OpenAI monthly spend resets its identity at UTC month boundaries;
+    // wallet balances (MiniMax/New API admin) must keep their last good value.
+    target.sourceId === 'openai' && target.mode === 'admin' ? utcMonthStart(now) : undefined,
   ])
+}
+
+const USAGE_MODES: readonly UsageMode[] = ['api', 'account', 'coding-plan', 'admin']
+
+/** Instance keys may carry a `:hash` suffix, so read source/mode from the fixed leading segments. */
+function keyIdentity(key: string): { sourceId: string; mode: UsageMode } {
+  const [sourceId = '', rawMode] = key.split(':')
+  const mode = USAGE_MODES.find(candidate => candidate === rawMode) ?? 'api'
+  return { sourceId, mode }
 }
 
 /**
@@ -165,9 +176,10 @@ export class BalanceLineStore {
     const signal = this.owner.signal
     const target = this.currentTargets().find(candidate => candidate.key === key)
     if (target === undefined) {
+      const identity = keyIdentity(key)
       return {
-        sourceId: key.split(':')[0] ?? '',
-        mode: key.endsWith(':account') ? 'account' : key.endsWith(':coding-plan') ? 'coding-plan' : key.endsWith(':admin') ? 'admin' : 'api',
+        sourceId: identity.sourceId,
+        mode: identity.mode,
         balances: [], windows: [], fetchedAt: this.deps.clock.now(),
         error: { kind: 'config', detail: `unknown target ${key}` },
       }
@@ -201,6 +213,7 @@ export class BalanceLineStore {
       source.fixedBaseUrl !== true && (credential?.baseUrlPinned === true || target.baseUrlPinned === true),
       credential?.ref ?? target.apiKeyRef, credential?.apiKey, credential?.identity,
       credential?.secret?.ref, credential?.secret?.value,
+      target.userId,
     ])).digest('hex')
     if ((this.generations.get(key) ?? 0) !== generationAtLookup &&
       this.identities.get(key) !== identity) {
@@ -262,6 +275,7 @@ export class BalanceLineStore {
         mode: target.mode,
         balances: reading.balances,
         windows: reading.windows,
+        ...(reading.tokenUsage === undefined ? {} : { tokenUsage: reading.tokenUsage }),
         ...(reading.currentMonthSpend === undefined ? {} : { currentMonthSpend: reading.currentMonthSpend }),
         fetchedAt,
       }
@@ -277,8 +291,9 @@ export class BalanceLineStore {
   }
 
   private stoppedSnapshot(key: string): UsageSnapshot {
+    const identity = keyIdentity(key)
     return {
-      sourceId: key.split(':')[0] ?? '', mode: key.endsWith(':account') ? 'account' : key.endsWith(':coding-plan') ? 'coding-plan' : key.endsWith(':admin') ? 'admin' : 'api',
+      sourceId: identity.sourceId, mode: identity.mode,
       balances: [], windows: [], fetchedAt: this.deps.clock.now(),
       error: { kind: 'config', detail: 'refresh stopped' },
     }

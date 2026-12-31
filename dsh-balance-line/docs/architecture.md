@@ -26,7 +26,7 @@ flowchart LR
 | 位置 | 职责 |
 |---|---|
 | [src/index.ts](../src/index.ts) | 装配、读取当前宿主服务、选择账号/HTTP通道、监听turn/end及账号签出 |
-| [shared/providers.ts](../src/shared/providers.ts)、[host/targets.ts](../src/host/targets.ts) | 模式/来源/覆盖解析，首个provider拥有source+mode目标 |
+| [shared/providers.ts](../src/shared/providers.ts)、[host/targets.ts](../src/host/targets.ts) | 模式/来源/覆盖解析，账户实例 key（`instanceTargetKey`）与目标去重归属 |
 | [host/deepseek-account.ts](../src/host/deepseek-account.ts) | 当前登录身份摘要、宿主钱包读取、前后身份复核与安全错误 |
 | [host/credentials.ts](../src/host/credentials.ts)、[provider-refs.ts](../src/host/provider-refs.ts)、[credential-fallback.ts](../src/host/credential-fallback.ts) | API Key候选、实时服务查找与直接回退 |
 | [host/read.ts](../src/host/read.ts)、[sources](../src/host/sources/index.ts) | HTTP超时/镜像/错误分类，各来源request与parse |
@@ -41,7 +41,7 @@ flowchart LR
 
 ## 关键边界
 
-`BalanceLineStore`在每次读取时重新解析目标和有效凭据。目标的端点和自动发现凭据由同一owner provider持有，自定义origin不使用未显式绑定的适配器默认密钥。固定端点源（`fixedBaseUrl`，如火山）不携带 baseUrl/baseUrlPinned 入目标，也不计入身份哈希；其余来源的 endpoint/pin/ref/preferredRefs 构成目标签名，有效密钥或账号身份摘要进入私有缓存身份。配置代次变化拒绝旧结果；失败保留同身份成功读数。目标失效会取消该目标在途HTTP，stop取消本生命周期全部请求，阻止延迟凭据查询和镜像回退继续发请求，重新start使用新signal。source+mode合并仍不是独立多账户注册。
+`BalanceLineStore`在每次读取时重新解析目标和有效凭据。目标的端点和自动发现凭据由同一owner provider持有，自定义origin不使用未显式绑定的适配器默认密钥。固定端点源（`fixedBaseUrl`，如火山）不携带 baseUrl/baseUrlPinned 入目标，也不计入身份哈希；其余来源的 endpoint/pin/ref/preferredRefs 构成目标签名，有效密钥或账号身份摘要进入私有缓存身份。配置代次变化拒绝旧结果；失败保留同身份成功读数。目标失效会取消该目标在途HTTP，stop取消本生命周期全部请求，阻止延迟凭据查询和镜像回退继续发请求，重新start使用新signal。目标与快照的键是账户实例键：默认官方 origin 且无显式 ref 覆盖时为 `source:mode`，自定义 origin（不在该源 `officialOrigins` 内）或显式 `apiKeyRef`/`secretKeyRef` 覆盖时为 `source:mode:<16位哈希>`（`refresh.ts` 解析键时按前两段取 `sourceId`/`mode`，不依赖后缀匹配）。同一实例键的多个 provider 合并为一个 target（同账户不重复查询）；不同实例键各自持有 endpoint、凭据和缓存，因此同源的多个中转站或多个 Key 可并发轮询且切换 provider 时不会读到彼此余额。管理密钥路径中 OpenAI 固定官方 HTTPS，MiniMax `admin` 收敛官方 origin 白名单，New API `admin` 只解析显式 `adminKeyRef` 并校验纯数字 `userId`。
 
 OpenAI Admin 路径只解析 provider 显式 `adminKeyRef`，不继承推理端点／凭据；固定官方HTTPS，独立严格分页器在一个报告时钟和总截止时间下重查整月。`currentMonthSpend` 单独经codec传输，不进入余额／窗口。UTC月初进入目标签名；跨月取消并拒绝旧响应，Client共享display另抑制过期月金额。`fetchedAt`仅为查询时间，不是入账水位或最终账单保证。
 

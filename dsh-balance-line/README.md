@@ -2,7 +2,7 @@
 
 **中文** | [English](./README.en.md)
 
-在 [DSH（DeepSeek Harness）](https://github.com/deepseek-ai/deepseek-harness) 输入框上方显示当前模型供应商的**账户余额**、**Coding Plan 套餐额度**，或显式启用的 **OpenAI 组织本月已报告消费**。支持的来源：DeepSeek（API Key 与账号登录）、OpenRouter、火山引擎、z.ai / GLM、Kimi / Moonshot、OpenCode Zen Go、Sub2API 与 OpenAI（Admin）。
+在 [DSH（DeepSeek Harness）](https://github.com/deepseek-ai/deepseek-harness) 输入框上方显示当前模型供应商的**账户余额**、**API Key 额度**、**Coding Plan 套餐额度**，或显式启用的**管理密钥读数**（OpenAI 组织本月消费、MiniMax 按量余额、New API 账户钱包余额）。内置 13 个数据源：DeepSeek（API Key 与账号登录）、z.ai / GLM、Kimi / Moonshot、OpenCode Zen Go、Sub2API、New API、OpenAI、火山引擎、OpenRouter、SiliconFlow、MiniMax、StepFun 与 Xiaomi MiMo；其中 New API 源可适配任意兼容的 New API 站点。
 
 ## 功能
 
@@ -11,6 +11,7 @@
 - 火山引擎账户余额（`AvailableBalance` 及现金拆分），AK/SK 支持默认凭据名、环境变量或设置页单独凭据名覆盖。
 - OpenRouter 账户 credits 余额（`total_credits − total_usage`，USD，负余额如实显示）与每日免费模型请求次数（已用/上限，UTC 次日 0 点重置）；路由 id 含 `openrouter` 或端点为 `openrouter.ai` 时自动识别。
 - 可显式启用 OpenAI Admin 模式，显示整个组织在当前 UTC 月已报告的 USD 消费（不是余额，自动模式不会选它）。
+- New API 既支持用推理 Key 查当前 Key 额度（无上限时显示已用金额），也支持用系统访问令牌 + 用户 ID 查站点账户钱包（自动按站点 `quota_per_unit` 与币种汇率换算）。同一账户实例合并查询，不同中转站或不同凭据各自独立缓存，不会互相串余额。
 - 凭据边界：自动发现只读取目标供应商在同一 origin 声明的凭据，内置默认凭据名不会发给自定义 origin；签名源固定使用其声明的密钥对。
 - 请求安全：所有余额请求拒绝重定向，响应体上限 1 MiB；错误详情不回显响应体片段、服务端 Message 或密钥片段。
 - 同一有效身份下请求失败时保留上次成功读数并标记陈旧、年龄和原因；RPC 传输失败也会明确标出旧值。
@@ -70,8 +71,8 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 ## 快速开始
 
 1. 打开 **插件 → 余额栏 → 配置**（配置面板挂载在该插件行的配置入口）。
-2. 每个供应商一行，用下拉菜单选择“自动”、支持的 API Key 余额／账号余额／Coding Plan／隐藏；行内显示检测到的来源与状态，模型清单与高级覆盖默认折叠在“高级”里。
-3. 自建 Sub2API：在高级区“数据源”手动选择 `Sub2API`，复用供应商已有接口地址或在高级区填写实例地址。未知的自定义网关不会被自动当作 Sub2API 轮询（避免对不兼容 `/v1/usage` 的中转发错请求）；自动识别不到时会显示无可用数据源，可在设置页手动指定来源。
+2. 每个供应商一行，用下拉菜单选择“自动”或该来源支持的具体模式（如 API Key 余额／API Key 额度／Coding Plan／管理密钥余额等）及“隐藏”；行内显示检测到的来源与状态，模型清单与高级覆盖默认折叠在“高级”里。
+3. 自建 Sub2API 或 New API 中转：在高级区“数据源”手动选择 `Sub2API` 或 `New API`，复用供应商已有接口地址或在高级区填写实例地址。未知的自定义网关不会被自动当作 Sub2API 或 New API 轮询；自动识别不到时会显示无可用数据源，可在设置页手动指定来源。路由 id 明确含 `sub2api` 或 `newapi` 时会自动建议对应来源。
 4. 修改模式、排序、来源、端点、凭据名、刷新策略或显示选项后，点击**保存设置**统一生效；**重置**恢复最新已保存配置，离开页面丢弃未保存草稿。未保存的配置草稿不改变输入框上方状态行。
 5. “立即刷新”主动查询**已保存配置**的读数，不保存草稿；失败原因显示在行内及悬停提示中。
 
@@ -88,10 +89,15 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 | OpenRouter | 账户 credits 剩余（USD，可为负）；每日免费模型请求次数（已用/上限，重置于 UTC 次日 0 点） | — | `OPENROUTER_API_KEY`（复用 DSH 供应商凭据） |
 | 火山引擎（Volcengine） | 账户可用余额（`AvailableBalance` / `CashBalance`），仅余额 | — | 控制台 AK/SK：`VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY`（可用 `apiKeyRef` / `secretKeyRef` 覆盖） |
 | OpenAI 官方 | 普通密钥无余额接口；显式 Admin 模式显示组织本月 USD 消费（非余额） | — | 手动独立 `adminKeyRef`；自动不读取密钥 |
-| z.ai / 智谱 GLM | — | 5h / 7d 已用 % | `ZAI_API_KEY` 等 |
+| z.ai / 智谱 GLM | 可用余额（`api` 模式，`availableBalance`） | 5h / 7d 已用 %（默认自动模式） | `ZAI_API_KEY` 等 |
 | Kimi / Moonshot | 人民币余额 | Kimi Code 订阅窗口 | `MOONSHOT_API_KEY` / `KIMI_CODING_API_KEY` |
 | OpenCode Zen Go | — | 5h / 7d / 30d 已用 % | `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` |
 | Sub2API | 余额或 key 配额 | 按实例响应，如 5h / 1d / 7d / 30d | `SUB2API_API_KEY` 及实例地址（路由 id 或显式来源） |
+| New API | 「API Key 额度」模式显示当前 Key 剩余额度（无上限时显示累计已用）；「账户余额（访问令牌）」模式显示账户钱包余额（按站点币种 CNY/USD） | — | API Key 模式复用推理 Key；账户钱包模式用显式 `adminKeyRef`（系统访问令牌）+ 数字 `userId`，均需实例地址 |
+| SiliconFlow | 账户总余额（国内 CNY / 国际 USD） | — | `SILICONFLOW_API_KEY`（复用推理 Key） |
+| MiniMax | 按量模式显示账户可用余额（需控制台 Admin Key） | Coding Plan 5h / 7d 已用 %（`sk-api-` 按量 Key 拒绝查套餐） | 套餐用 `MINIMAX_API_KEY`；按量用显式 `adminKeyRef`（Admin Key） |
+| StepFun | 账户余额（含现金 / 代金券拆分） | Step Plan 5h / 7d 或积分桶（`credits`）窗口 | `STEPFUN_API_KEY`（复用推理 Key） |
+| Xiaomi MiMo | 按量可用余额（固定官方域名） | Token Plan 积分窗口（固定 `token-plan-cn.xiaomimimo.com`） | `MIMO_API_KEY` / `MIMO_TOKEN_PLAN_API_KEY`（或路由 id / endpoint 自动识别） |
 
 **DeepSeek 账号登录与 API Key**：`deepseek-account` 路由使用 Harness 登录账号读取余额，无需 API Key；`deepseek-official` 路由使用 API Key 余额。两者独立查询和缓存，账号模式不回退使用 `DEEPSEEK_API_KEY`。
 
@@ -100,6 +106,13 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 1. 由组织 owner 在 [Admin keys](https://platform.openai.com/settings/organization/admin-keys) 创建专用管理密钥，建议只授予只读 Usage 权限。
 2. 在供应商行手动选择“组织月消费（Admin Key）”，填写独立 `adminKeyRef` 并保存设置，再粘贴保存密钥。
 3. 读数来自官方 Costs API（固定 `https://api.openai.com/v1/organization/costs`，拒绝重定向），表示**整个组织在当前 UTC 日历月已报告的 USD 消费**，不是余额、不是当前项目/会话费用、也不是最终账单；入账可能延迟。
+
+**New API 两种模式的口径区别**：
+- 在 New API 控制台里，一把 `sk-` 推理 Key 可以有单独的额度上限，也可以设为「无限额度」共用账户钱包。选「API Key 额度」（`api`）时用这把推理 Key 查到的只是**这把 Key 自己的额度**：有上限显示剩余美元额度，无上限时显示「已用 $X」（并附说明），不会把账户余额当成它的余额。
+- 选「账户余额（访问令牌）」（`admin`）时，需要到 New API 站点后台「个人设置 → 系统访问令牌」生成访问令牌，并查到你的**数字用户 ID**（纯数字，不是用户名）：在高级区填 `adminKeyRef`（建议如 `MY_RELAY_TOKEN`）和「用户 ID」，保存设置后把访问令牌粘贴进凭据框保存。查询前会先读站点公开的 `/api/status` 获取该站的额度单位与人民币换算率，避免把人民币站余额错标成美元。
+- New API 不会被自动套到任意未知中转网关；请在供应商行「高级 → 数据源」手动选择 `New API`（或让路由 id 含 `newapi`）。
+
+**MiniMax 套餐与按量**：`coding-plan` 模式要求套餐 Key（`sk-cp-`），遇到按量付费 Key（`sk-api-` 开头）会直接提示改用管理密钥模式而不发请求（因为按量 Key 查套餐接口会返回假的「剩余 100%」）。按量余额需要 MiniMax 控制台单独创建的 Admin Key，选择「按量余额（Admin Key）」并填独立 `adminKeyRef`；该 Admin Key 只会发往 MiniMax 官方域名（`api.minimax.cn` 或 `api.minimax.io`），绝不会发往第三方中转地址。
 
 **凭据归属与自定义 origin 安全边界**：自动发现凭据只读取目标 owner 在同一 origin 声明的 `apiKeyEnv`，不聚合同来源其他 provider 的密钥。供应商被改到自定义 origin（非官方默认 origin 及镜像 origin）时，只有用户显式填写的 `apiKeyRef`（或该 provider 自身声明且 origin 匹配的凭据名）会被使用；内置默认环境变量名（如 `DEEPSEEK_API_KEY`）不会发给自定义 origin。AK/SK 等签名源固定使用其声明的密钥对，不会把供应商推理 Key（如 `VOLCES_API_KEY`）当作 AK。
 
@@ -128,7 +141,7 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 
 ## 已知限制
 
-- **账户范围**：每个 `source+mode` 只保留一个目标，由首个有效供应商拥有；不支持同时并列展示多个独立账号的同一来源。
+- **账户范围**：按「账户实例」隔离目标与缓存——相同数据源、模式、有效 origin 与凭据来源合并为一个目标（同一账户不重复查询）；不同中转站 origin 或不同显式凭据名各自生成独立实例目标，互不覆盖。状态行一次只显示当前模型所属 provider 的那个实例读数，不在同一行并排罗列多个账户。
 - **端点与凭据**：非 loopback 的自定义 `http://` 网关会以明文 HTTP 发送 Bearer 凭据（局域网自建 Sub2API 场景由用户自行评估；公网网关请使用 HTTPS）。
 - **未验收范围**：火山引擎真实账户读数现场核对、OpenAI Admin 组织总额与官方账单对账，以及部分厂商月额度/多区域真实账户对照仍需用户在自有账号下确认（详见 [待办清单](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)）。
 - 不做历史账本、回合成本归因或点击状态行跳转设置。
@@ -152,4 +165,4 @@ npm run smoke:runtime
 
 ## 许可与致谢
 
-以 [MIT](./LICENSE) 许可发布。早期代码基于 [takboo/dsh-usage-state](https://github.com/takboo/dsh-usage-state)（takboo，MIT）；MIT 允许修改与再分发，原始版权声明保留在 `LICENSE` 中。数据源行为参考了 [dsh-cost-meter](https://github.com/Han-1413141/dsh-cost-meter)（Han-1413141，MIT）。宿主平台为 DSH，使用其设置、凭据、RPC、插槽和主题 token；界面控件由插件实现。问题与建议请提交到本仓库 [Issues](https://github.com/enenlhh/dsh-plugins/issues)。
+以 [MIT](./LICENSE) 许可发布。早期代码基于 [takboo/dsh-usage-state](https://github.com/takboo/dsh-usage-state)（takboo，MIT）；MIT 允许修改与再分发，原始版权声明保留在 `LICENSE` 中。数据源行为参考了 [dsh-cost-meter](https://github.com/Han-1413141/dsh-cost-meter)（Han-1413141，MIT）以及 [pi-new-api-balance](https://github.com/q107580018/pi-new-api-balance)（mr_qiu_2026，MIT；New API 站点 `quota_per_unit`/币种校准与无上限哨兵处理思路）。宿主平台为 DSH，使用其设置、凭据、RPC、插槽和主题 token；界面控件由插件实现。问题与建议请提交到本仓库 [Issues](https://github.com/enenlhh/dsh-plugins/issues)。

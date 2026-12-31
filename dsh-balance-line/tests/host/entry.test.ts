@@ -5,6 +5,7 @@ import { apply, createBalanceLine, inject, name, type PluginContextLike, type Ba
 import type { FetchLike } from '../../src/host/read.ts'
 import { TYPERT } from '../../src/host/typert.ts'
 import type { VolatileLike } from '../../src/host/settings.ts'
+import { snapshotBySource } from '../support/instance-keys.ts'
 
 const BALANCE_BODY = { is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '66.28' }] }
 
@@ -188,7 +189,7 @@ test('state exposes origin-only hints for providers recognized from their declar
   const wire = JSON.parse(JSON.stringify(state)) as Record<string, unknown>
 
   assert.deepEqual(wire.endpointHints, { 'custom-account': 'https://api.deepseek.com' })
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 66.28, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 66.28, currency: 'CNY' }])
   for (const secret of ['url-secret', 'url-token', 'custom-test-key']) assert.equal(JSON.stringify(wire).includes(secret), false)
 })
 
@@ -213,19 +214,19 @@ test('Sub2API discovery and source overrides reuse the provider endpoint and key
     try {
       const state = await service.getState(false)
       assert.deepEqual(requests, [{ url: 'https://relay.example/v1/usage', authorization: 'Bearer fake-relay-key' }], provider)
-      assert.deepEqual(state.snapshots['sub2api:api']?.balances, [{ amount: 12.5, currency: 'USD' }])
+      assert.deepEqual(snapshotBySource(state.snapshots, 'sub2api', 'api')?.balances, [{ amount: 12.5, currency: 'USD' }])
       assert.deepEqual(state.endpointHints, { [provider]: 'https://relay.example' })
       assert.equal(state.snapshots['kimi:api'], undefined)
       assert.equal(state.snapshots['zai:coding-plan'], undefined)
       const report = await service.describeCredentials()
-      assert.equal(report.credentials['sub2api:api']?.ref, 'RELAY_KEY')
+      assert.deepEqual(Object.values(report.credentials).map(item => item.ref), ['RELAY_KEY'])
     } finally {
       host.dispose()
     }
   }
 })
 
-test('the first displayed provider owns both the endpoint and its credential', async () => {
+test('gateways on different origins each own their endpoint and credential without merging', async () => {
   const settings = {
     order: ['relay', 'trusted'],
     providers: { relay: { sourceId: 'sub2api', mode: 'api' }, trusted: { sourceId: 'sub2api', mode: 'api' } },
@@ -244,12 +245,18 @@ test('the first displayed provider owns both the endpoint and its credential', a
   } }))
   try {
     await service.getState(true)
-    assert.deepEqual(requests, [{ url: 'https://relay.example/v1/usage', authorization: 'Bearer fake-relay-key' }])
-    assert.equal((await service.describeCredentials()).credentials['sub2api:api']?.ref, 'RELAY_KEY')
+    assert.deepEqual(requests, [
+      { url: 'https://relay.example/v1/usage', authorization: 'Bearer fake-relay-key' },
+      { url: 'https://trusted.example/v1/usage', authorization: 'Bearer fake-trusted-key' },
+    ])
+    assert.equal(Object.keys((await service.describeCredentials()).credentials).length, 2)
     settings.order = ['trusted', 'relay']
     host.emit('loader/volatile-update')
     await service.getState(true)
-    assert.deepEqual(requests[1], { url: 'https://trusted.example/v1/usage', authorization: 'Bearer fake-trusted-key' })
+    // Changing display order never swaps which key/endpoint belongs to which target.
+    const report = await service.describeCredentials()
+    assert.equal(Object.values(report.credentials).filter(item => item.ref === 'RELAY_KEY').length, 1)
+    assert.equal(Object.values(report.credentials).filter(item => item.ref === 'TRUSTED_KEY').length, 1)
   } finally {
     host.dispose()
   }
@@ -272,9 +279,14 @@ test('a custom-origin owner with a missing key cannot borrow another provider or
       const service = createBalanceLine(host.ctx, deps(host, { fetch }))
       try {
         const state = await service.getState(true)
-        assert.deepEqual(urls, [], `${sourceId}: ${declaredRef ?? 'no owner ref'}`)
-        assert.equal(state.snapshots[`${sourceId}:api`]?.error?.kind, 'config')
-        assert.equal((await service.describeCredentials()).credentials[`${sourceId}:api`]?.configured, false)
+        // No request ever goes to the missing-key owner's origin, and none carries another owner's key.
+        assert.deepEqual(urls.filter(url => url.startsWith('https://owner.example/')), [])
+        const expectedUrl = sourceId === 'sub2api' ? 'https://other.example/v1/usage' : 'https://other.example/user/balance'
+        assert.deepEqual(urls, [expectedUrl], `${sourceId}: ${declaredRef ?? 'no owner ref'}`)
+        const report = await service.describeCredentials()
+        const unconfigured = Object.values(report.credentials).filter(item => item.configured === false)
+        assert.equal(unconfigured.length, 1, 'only the missing-key owner target is unconfigured')
+        assert.ok(Object.values(state.snapshots).some(item => item.error?.kind === 'config'))
       } finally {
         host.dispose()
       }
@@ -294,7 +306,7 @@ test('explicit provider credential refs remain valid at custom origins', async (
   try {
     await service.getState(true)
     assert.deepEqual(requests, [{ url: 'https://custom.example/user/balance', authorization: 'Bearer fake-explicit-key' }])
-    assert.equal((await service.describeCredentials()).credentials['deepseek:api']?.ref, 'EXPLICIT_KEY')
+    assert.deepEqual(Object.values((await service.describeCredentials()).credentials).map(item => item.ref), ['EXPLICIT_KEY'])
   } finally {
     host.dispose()
   }
@@ -311,7 +323,7 @@ test('official defaults work without an owner ref but do not replace a missing d
     try {
       const state = await service.getState(true)
       assert.deepEqual(urls, declared ? [] : ['https://api.deepseek.com/user/balance'])
-      assert.equal(state.snapshots['deepseek:api']?.error?.kind, declared ? 'config' : undefined)
+      assert.equal(snapshotBySource(state.snapshots, 'deepseek', 'api')?.error?.kind, declared ? 'config' : undefined)
     } finally {
       host.dispose()
     }
@@ -418,7 +430,8 @@ test('a lookup started before an ABA configuration edit is resolved again before
   const state = await pending
 
   assert.equal(lookups, 2)
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.equal(Object.values(state.snapshots).filter(item => item.sourceId === 'deepseek' && item.mode === 'api').length, 1, 'stale instance snapshot must not linger')
 })
 
 test('changing the DSH-declared credential ref invalidates an in-flight account request', async () => {
@@ -532,7 +545,7 @@ test('getState reads the configured model and returns its balance', async () => 
 
   assert.deepEqual(urls, ['https://api.deepseek.com/user/balance'])
   assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 66.28, currency: 'CNY' }])
-  assert.equal(state.sources.length, 8)
+  assert.equal(state.sources.length, 13)
   assert.equal(state.sources.find(source => source.id === 'openai')?.unavailable?.reason, 'openai-public-api')
 })
 
@@ -701,7 +714,7 @@ test('a provider that declares a base URL is polled at that host', async () => {
   const state = await service.getState(false)
 
   assert.deepEqual(urls, ['https://api.z.ai/api/monitor/usage/quota/limit'])
-  assert.deepEqual(state.snapshots['zai:coding-plan']?.windows.map(window => window.id), ['5h', '7d'])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'zai', 'coding-plan')?.windows.map(window => window.id), ['5h', '7d'])
 })
 
 test('a provider credential override selects the requested account for readings and descriptions', async () => {
@@ -721,7 +734,7 @@ test('a provider credential override selects the requested account for readings 
   const report = await service.describeCredentials()
 
   assert.deepEqual(headers, ['Bearer team-test-key'])
-  assert.equal(report.credentials['deepseek:api']?.ref, 'TEAM_KEY')
+  assert.deepEqual(Object.values(report.credentials).map(item => item.ref), ['TEAM_KEY'])
   assert.equal(JSON.stringify(report).includes('team-test-key'), false)
 })
 
@@ -781,7 +794,8 @@ test('changing the provider endpoint does not reuse the previous account reading
   host.emit('loader/volatile-update')
   const state = await service.getState(false)
 
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.equal(Object.values(state.snapshots).length, 1, 'the previous origin reading is dropped, not mixed in')
   assert.deepEqual(urls, ['https://first.example/user/balance', 'https://second.example/user/balance'])
   assert.equal(JSON.stringify(state).includes('account-test-key'), false)
 })
@@ -807,8 +821,10 @@ test('a late response from the previous endpoint cannot replace the new account 
   release?.()
   const state = await pending
 
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
-  assert.deepEqual((await service.getState(false)).snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 22, currency: 'CNY' }])
+  const after = (await service.getState(false)).snapshots
+  assert.deepEqual(snapshotBySource(after, 'deepseek', 'api')?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.equal(Object.values(after).some(item => item.balances[0]?.amount === 11), false)
 })
 
 test('returning to an earlier endpoint still rejects its older in-flight response', async () => {
@@ -841,7 +857,8 @@ test('returning to an earlier endpoint still rejects its older in-flight respons
   release?.()
   const state = await pending
 
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 33, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 33, currency: 'CNY' }])
+  assert.equal(Object.values(state.snapshots).some(item => item.balances[0]?.amount === 11), false)
 })
 
 test('polling state preserves the host idle cadence while explicit refresh remains immediate', async () => {
@@ -895,9 +912,11 @@ test('a configuration edit invalidates an in-flight response before the next bro
   settings.providers.deepseek.baseUrl = 'https://second.example'
   host.emit('loader/volatile-update')
   release?.()
-  const state = await pending
+  await pending
+  const state = await service.getState(false)
 
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.equal(Object.values(state.snapshots).some(item => item.balances[0]?.amount === 11), false)
 })
 
 test('a delayed credential lookup cannot restore the previous provider configuration', async () => {
@@ -928,7 +947,8 @@ test('a delayed credential lookup cannot restore the previous provider configura
   release?.()
   const state = await pending
 
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'deepseek', 'api')?.balances, [{ amount: 22, currency: 'CNY' }])
+  assert.equal(Object.values(state.snapshots).some(item => item.balances[0]?.amount === 11), false, 'old in-flight response must never be written under any key')
 })
 
 test('Kimi and Moonshot auto discovery reads separate credentials, crosses RPC, and preserves stale quotas', async () => {
@@ -953,18 +973,19 @@ test('Kimi and Moonshot auto discovery reads separate credentials, crosses RPC, 
     { url: 'https://api.moonshot.ai/v1/users/me/balance', key: 'Bearer fake-wallet' },
     { url: 'https://api.kimi.ai/coding/v1/usages', key: 'Bearer fake-code' },
   ])
-  assert.deepEqual(state.snapshots['kimi:api']?.balances, [{ amount: 100, currency: 'CNY' }])
-  assert.deepEqual(state.snapshots['kimi:coding-plan']?.windows, [{ id: '5h', usedPercent: 25 }, { id: 'month', usedPercent: 50 }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'kimi', 'api')?.balances, [{ amount: 100, currency: 'CNY' }])
+  assert.deepEqual(snapshotBySource(state.snapshots, 'kimi', 'coding-plan')?.windows, [{ id: '5h', usedPercent: 25 }, { id: 'month', usedPercent: 50 }])
   const invocation = TYPERT.invocations.find(invocation => invocation.method === 'getState')!
   const codec = invocation.result.create() as { parse(value: unknown): unknown }
   codec.parse(JSON.parse(JSON.stringify(state)))
   const report = await service.describeCredentials()
-  assert.equal(report.credentials['kimi:api']?.ref, 'WALLET_KEY')
-  assert.equal(report.credentials['kimi:coding-plan']?.ref, 'CODE_KEY')
+  assert.ok(Object.values(report.credentials).some(item => item.ref === 'WALLET_KEY' && item.configured))
+  assert.ok(Object.values(report.credentials).some(item => item.ref === 'CODE_KEY' && item.configured))
   for (const kind of ['auth', 'parse'] as const) {
     failure = kind
-    const stale = (await service.getState(true)).snapshots['kimi:coding-plan']!
-    assert.deepEqual(stale.windows, state.snapshots['kimi:coding-plan']?.windows)
+    const nextSnapshots = (await service.getState(true)).snapshots
+    const stale = snapshotBySource(nextSnapshots, 'kimi', 'coding-plan')!
+    assert.deepEqual(stale.windows, snapshotBySource(state.snapshots, 'kimi', 'coding-plan')?.windows)
     assert.equal(stale.error?.kind, kind)
     assert.equal(stale.stale, true)
   }

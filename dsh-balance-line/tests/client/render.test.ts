@@ -14,6 +14,7 @@ import type { SourceCatalog } from '../../src/shared/display.ts'
 import type { UsageSnapshot } from '../../src/shared/types.ts'
 import type { CredentialsRemoteLike } from '../../src/client/context.ts'
 import type { CredentialDescription } from '../../src/shared/rpc.ts'
+import { resolvedKey } from '../support/instance-keys.ts'
 
 /**
  * Server-side renders of the real components. Effects (polling, settings
@@ -483,7 +484,7 @@ test('Volcengine SK credential ref override input shows the configured ref name 
         catalog: toSourceCatalog([volcengine]),
         models: [{ provider: 'volces', providerName: 'volces', model: 'doubao', name: 'Doubao' }],
         credentials: {
-          'volcengine:api': {
+          [resolvedKey('volces', { volces: { mode: 'api', sourceId: 'volcengine', apiKeyRef: 'CUSTOM_AK', secretKeyRef: 'CUSTOM_SK' } })]: {
             candidates: [{ ref: 'CUSTOM_AK', configured: true, writable: true }],
             configured: false,
             secretCandidates: [
@@ -860,7 +861,7 @@ for (const amount of [12.34, 0, null]) {
     const line = renderToStaticMarkup(h(StatusLine, {
       t, settings: settingsWith(configWith({ openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } })),
       useProjection: projectionOf({ provider: 'openai', model: 'm' }),
-      balanceLine: storeWith({ catalog: toSourceCatalog(), snapshots: { 'openai:admin': {
+      balanceLine: storeWith({ catalog: toSourceCatalog(), snapshots: { [resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } })]: {
         sourceId: 'openai', mode: 'admin', fetchedAt: now, balances: [], windows: [],
         currentMonthSpend: { amount, currency: 'USD', scope: 'organization', monthStart: Date.UTC(2026, 0, 1), monthEnd: Date.UTC(2026, 1, 1) },
       } } }),
@@ -879,10 +880,11 @@ test('an expired monthly snapshot cannot show last month as this month’s numer
   const line = renderToStaticMarkup(h(StatusLine, {
     t, settings: settingsWith(configWith({ openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } })),
     useProjection: projectionOf({ provider: 'openai', model: 'm' }),
-    balanceLine: storeWith({ catalog: toSourceCatalog(), snapshots: { 'openai:admin': {
+    balanceLine: storeWith({ catalog: toSourceCatalog(), snapshots: { [resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } })]: {
       sourceId: 'openai', mode: 'admin', fetchedAt: Date.UTC(2026, 0, 31), balances: [], windows: [], stale: true,
       currentMonthSpend: { amount: 99, currency: 'USD', scope: 'organization', monthStart: Date.UTC(2026, 0, 1), monthEnd: Date.UTC(2026, 1, 1) },
     } } }),
   }))
   assert.doesNotMatch(line, /\$99\.00|Organization 2026-02 spend \$/)
+  assert.match(line, /Reading…/, 'expired month snapshot must resolve to the loading state, not a missing snapshot')
 })

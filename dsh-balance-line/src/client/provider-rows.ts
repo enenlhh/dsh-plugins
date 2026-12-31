@@ -24,6 +24,7 @@ export interface BuildProviderRowsInput {
   config: BalanceLineConfig
   catalog: SourceCatalog
   endpointHints?: Readonly<Record<string, string>>
+  keyEnvs?: Readonly<Record<string, string>>
   /**
    * The live DSH provider registry.
    *
@@ -75,6 +76,7 @@ export function buildProviderRows(input: BuildProviderRowsInput): ProviderRow[] 
     const resolution = resolveProvider({
       provider, config: input.config, catalog: input.catalog,
       ...(endpointHint === undefined ? {} : { endpointHint }),
+      ...(input.keyEnvs?.[provider] === undefined ? {} : { ownerKeyEnv: input.keyEnvs[provider] }),
     })
     const sourceId = resolution.sourceId ?? entry?.sourceId ?? suggestSourceId(provider, entry?.baseUrl ?? endpointHint) ?? null
     const source = sourceId === null ? undefined : input.catalog.find(candidate => candidate.id === sourceId)

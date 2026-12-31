@@ -159,6 +159,10 @@ export const kimi: UsageSource = {
       ? ['KIMI_CODING_API_KEY', 'KIMI_API_KEY', 'MOONSHOT_API_KEY']
       : ['MOONSHOT_API_KEY', 'KIMI_API_KEY']
   },
+  officialOrigins: {
+    api: ['https://api.moonshot.cn', 'https://api.moonshot.ai'],
+    'coding-plan': ['https://api.kimi.com', 'https://api.kimi.ai'],
+  },
 
   defaultBaseUrl(mode: UsageMode): string {
     return mode === 'coding-plan' ? KIMI_CODE_BASE_URL : MOONSHOT_BASE_URL

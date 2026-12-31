@@ -70,7 +70,7 @@ var SourceError = class extends Error {
 };
 // src/host/sources/deepseek.ts
 const DEFAULT_BASE_URL$2 = "https://api.deepseek.com";
-const BALANCE_PATH = "/user/balance";
+const BALANCE_PATH$2 = "/user/balance";
 /**
 * DeepSeek returns one entry per currency and the order is not stable, so a
 * fixed "first entry" read makes the displayed balance flip between the real
@@ -110,7 +110,7 @@ const deepseek = {
 	request(input) {
 		if (input.mode === "account") throw new SourceError("config", "Account balance requires the Harness account service");
 		return {
-			url: `${normalizeBaseUrl(input.baseUrl) ?? DEFAULT_BASE_URL$2}${BALANCE_PATH}`,
+			url: `${normalizeBaseUrl(input.baseUrl) ?? DEFAULT_BASE_URL$2}${BALANCE_PATH$2}`,
 			headers: {
 				authorization: `Bearer ${input.apiKey}`,
 				accept: "application/json"
@@ -244,7 +244,7 @@ const PROVIDER_MODES = [
 	"hidden",
 	"auto"
 ];
-function asRecord$7(value) {
+function asRecord$12(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
 function cleanString(value) {
@@ -267,7 +267,7 @@ function setOwn(target, key, value) {
 	});
 }
 function normalizeRefresh(value) {
-	const root = asRecord$7(value) ?? {};
+	const root = asRecord$12(value) ?? {};
 	const defaults = DEFAULT_CONFIG.refresh;
 	return {
 		intervalMinutes: clampInt(root.intervalMinutes, 1, 1440, defaults.intervalMinutes),
@@ -276,7 +276,7 @@ function normalizeRefresh(value) {
 	};
 }
 function normalizeDisplay(value) {
-	const root = asRecord$7(value) ?? {};
+	const root = asRecord$12(value) ?? {};
 	const defaults = DEFAULT_CONFIG.display;
 	const progressBar = typeof root.progressBar === "boolean" ? root.progressBar : defaults.progressBar;
 	const thresholdWarnPercent = clampInt(root.thresholdWarnPercent, 1, 100, defaults.thresholdWarnPercent);
@@ -292,12 +292,12 @@ function normalizeDisplay(value) {
 	};
 }
 function normalizeProviders(value) {
-	const root = asRecord$7(value);
+	const root = asRecord$12(value);
 	if (root === void 0) return {};
 	const providers = {};
 	for (const [id, raw] of Object.entries(root)) {
 		if (!isSafeKey(id)) continue;
-		const entry = asRecord$7(raw);
+		const entry = asRecord$12(raw);
 		if (entry === void 0) continue;
 		const rawMode = cleanString(entry.mode);
 		const normalized = { mode: PROVIDER_MODES.includes(rawMode) ? rawMode : "auto" };
@@ -311,6 +311,8 @@ function normalizeProviders(value) {
 		if (secretKeyRef !== "") normalized.secretKeyRef = secretKeyRef;
 		const adminKeyRef = cleanString(entry.adminKeyRef);
 		if (adminKeyRef !== "") normalized.adminKeyRef = adminKeyRef;
+		const userId = typeof entry.userId === "number" && Number.isSafeInteger(entry.userId) && entry.userId >= 0 ? String(entry.userId) : cleanString(entry.userId);
+		if (userId !== "") normalized.userId = userId;
 		setOwn(providers, id, normalized);
 	}
 	return providers;
@@ -336,7 +338,7 @@ function normalizeOrder(value, providers) {
 * plugin from loading. Malformed pieces fall back to defaults instead.
 */
 function normalizeConfig(raw) {
-	const root = asRecord$7(raw) ?? {};
+	const root = asRecord$12(raw) ?? {};
 	const providers = normalizeProviders(root.providers);
 	return {
 		order: normalizeOrder(root.order, providers),
@@ -349,6 +351,10 @@ const PROVIDER_HINTS = [
 	{
 		sourceId: "sub2api",
 		pattern: /sub-?2-?api/
+	},
+	{
+		sourceId: "newapi",
+		pattern: /new[-_]?api/
 	},
 	{
 		sourceId: "openrouter",
@@ -373,6 +379,33 @@ const PROVIDER_HINTS = [
 ];
 /** Volcengine auto-detection accepts only these exact route ids (case-insensitive). */
 const VOLCENGINE_PROVIDER_IDS = /* @__PURE__ */ new Set(["volces", "volcengine"]);
+/**
+* MiMo queries fixed official hosts (`fixedBaseUrl`), so like Volcengine it must
+* never bind to a route merely containing `mimo` (e.g. a third-party `mimo-relay`).
+*/
+const MIMO_PROVIDER_IDS = /* @__PURE__ */ new Set([
+	"mimo",
+	"xiaomi-mimo",
+	"xiaomimimo",
+	"mimo-token-plan",
+	"xiaomi-mimo-token-plan"
+]);
+/**
+* New vendor sources use exact route-id sets (like Volcengine) rather than loose
+* model-name substrings: a route named `minimax-m2` on a relay is a model label,
+* not proof that its account is MiniMax official.
+*/
+const EXACT_SOURCE_PROVIDER_IDS = /* @__PURE__ */ new Map([
+	["siliconflow", "siliconflow"],
+	["siliconflow-cn", "siliconflow"],
+	["siliconflow-com", "siliconflow"],
+	["minimax", "minimax"],
+	["minimax-cn", "minimax"],
+	["minimax-io", "minimax"],
+	["stepfun", "stepfun"],
+	["stepfun-cn", "stepfun"],
+	["stepfun-ai", "stepfun"]
+]);
 const HOST_HINTS = [
 	{
 		sourceId: "deepseek",
@@ -401,6 +434,22 @@ const HOST_HINTS = [
 	{
 		sourceId: "volcengine",
 		pattern: /(^|\.)(volces\.com|volcengineapi\.com)$/
+	},
+	{
+		sourceId: "siliconflow",
+		pattern: /(^|\.)api\.siliconflow\.(cn|com)$/
+	},
+	{
+		sourceId: "minimax",
+		pattern: /(^|\.)(api\.minimaxi\.com|api\.minimax\.cn|api\.minimax\.io)$/
+	},
+	{
+		sourceId: "stepfun",
+		pattern: /(^|\.)api\.stepfun\.(com|ai)$/
+	},
+	{
+		sourceId: "mimo",
+		pattern: /(^|\.)xiaomimimo\.com$/
 	}
 ];
 /** Exact official API host only: OpenAI-compatible gateway names do not count. */
@@ -426,15 +475,22 @@ function suggestSourceId(providerId, baseUrl) {
 	if (isOfficialOpenAIEndpoint(baseUrl)) return "openai";
 	const normalized = providerId.trim().toLowerCase();
 	if (VOLCENGINE_PROVIDER_IDS.has(normalized)) return "volcengine";
+	if (MIMO_PROVIDER_IDS.has(normalized)) return "mimo";
+	const exactSource = EXACT_SOURCE_PROVIDER_IDS.get(normalized);
+	if (exactSource !== void 0) return exactSource;
+	if (baseUrl !== void 0) {
+		let host;
+		try {
+			host = new URL(baseUrl.trim()).host.toLowerCase();
+		} catch {
+			host = void 0;
+		}
+		if (host !== void 0) {
+			for (const hint of HOST_HINTS) if (hint.pattern.test(host)) return hint.sourceId;
+		}
+	}
 	for (const hint of PROVIDER_HINTS) if (hint.pattern.test(normalized)) return hint.sourceId;
 	if (baseUrl === void 0) return normalized === "openai" || normalized === "openai-official" ? "openai" : void 0;
-	let host;
-	try {
-		host = new URL(baseUrl.trim()).host.toLowerCase();
-	} catch {
-		return;
-	}
-	for (const hint of HOST_HINTS) if (hint.pattern.test(host)) return hint.sourceId;
 }
 // src/shared/providers.ts
 /**
@@ -442,7 +498,7 @@ function suggestSourceId(providerId, baseUrl) {
 * *API* base (`https://api.z.ai/api/paas/v4`), while every adapter here appends its
 * own path to a bare origin, so only the origin is usable as our endpoint.
 */
-function originOf(url) {
+function originOf$3(url) {
 	if (url === void 0) return void 0;
 	try {
 		const parsed = new URL(url.trim());
@@ -453,7 +509,7 @@ function originOf(url) {
 }
 /** Kimi Code and Moonshot use distinct keys and billing endpoints. */
 function kimiMode(provider, endpoint) {
-	const origin = originOf(endpoint);
+	const origin = originOf$3(endpoint);
 	if (origin !== void 0) {
 		const host = new URL(origin).hostname;
 		if (host === "api.kimi.com" || host === "api.kimi.ai") return "coding-plan";
@@ -461,11 +517,92 @@ function kimiMode(provider, endpoint) {
 	}
 	return /(?:^|[^a-z])kimi[-_ ]?(?:for[-_ ]?coding|coding|code)(?:$|[^a-z])/i.test(provider) ? "coding-plan" : "api";
 }
-function withTarget(resolution) {
+/** MiMo Token Plan lives on its own origin/key line; pay-as-you-go uses the default `api` mode. */
+function mimoMode(provider, endpoint) {
+	const origin = originOf$3(endpoint);
+	if (origin !== void 0) {
+		const host = new URL(origin).hostname;
+		if (host.startsWith("token-plan") && host.endsWith(".xiaomimimo.com")) return "coding-plan";
+	}
+	return /token[-_ ]?plan/i.test(provider) ? "coding-plan" : "api";
+}
+function originOfDefault(source, mode) {
+	if (source === void 0) return void 0;
+	return originOf$3(source.defaultBaseUrl[mode]);
+}
+/** Official default and mirror origins declared for this source+mode in the catalog. */
+function officialOriginsFor(source, mode) {
+	if (source === void 0) return [];
+	const listed = source.officialOrigins?.[mode];
+	if (listed !== void 0) return listed;
+	const fallback = originOfDefault(source, mode);
+	return fallback === void 0 ? [] : [fallback];
+}
+/** Pure, platform-independent 32-bit FNV-1a hash (key disambiguation only, never security). */
+function hash32(text, seed) {
+	let hash = seed >>> 0;
+	for (let index = 0; index < text.length; index += 1) {
+		hash ^= text.charCodeAt(index);
+		hash = Math.imul(hash, 16777619) >>> 0;
+	}
+	return hash.toString(16).padStart(8, "0");
+}
+/**
+* Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
+* used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
+* which is identical on Host and Client (`entry.baseUrl` when pinned, else the
+* origin-only `endpointHint`), so both sides compute the exact same key.
+*/
+function baseKeyOf(value) {
+	if (value === void 0) return void 0;
+	const trimmed = value.trim().replace(/\/+$/, "").replace(/\/v\d+$/i, "");
+	return trimmed === "" ? void 0 : trimmed;
+}
+/**
+* Stable target/snapshot key for one account instance.
+*
+* An account instance is identified by source + mode + effective request base +
+* credential-ref identity (explicit ref, owner-declared `apiKeyEnv`, or owning
+* provider when no ref is declared). Only the unambiguous default — an official
+* origin with neither an explicit ref nor a non-default `ownerKeyEnv` — keeps the
+* bare `sourceId:mode` key; everything else gets a deterministic suffix.
+*/
+function instanceTargetKey(source, resolution, ownerKeyEnv) {
+	const sourceId = resolution.sourceId;
+	const mode = resolution.mode;
+	const baseKey = `${sourceId}:${mode}`;
+	if (mode === "account") return baseKey;
+	const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode);
+	const officialBases = officialOriginsFor(source, mode).map(baseKeyOf);
+	const onOfficialOrigin = effectiveBase !== void 0 && officialBases.includes(effectiveBase);
+	const hasExplicitRef = resolution.apiKeyRef !== void 0 || resolution.secretKeyRef !== void 0;
+	const defaultRef = source?.credentialRefs[mode]?.[0];
+	if (onOfficialOrigin && !hasExplicitRef && !(ownerKeyEnv !== void 0 && ownerKeyEnv !== defaultRef)) return baseKey;
+	const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : ownerKeyEnv !== void 0 ? `env:${ownerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
+	const parts = [
+		effectiveBase ?? "",
+		credentialIdentity,
+		resolution.secretKeyRef ?? "",
+		mode === "admin" ? resolution.userId ?? "" : ""
+	];
+	const serialized = JSON.stringify(parts);
+	return `${baseKey}:${hash32(serialized, 0x811c9dc5)}${hash32(serialized, 0x9e3779b9)}`;
+}
+function autoModeFor(source, provider, baseUrl) {
+	if (source.id === "deepseek" && provider === "deepseek-account") return "account";
+	if (source.id === "kimi") return kimiMode(provider, baseUrl);
+	if (source.id === "mimo") return mimoMode(provider, baseUrl);
+	return source.modes.find((mode) => mode !== "admin");
+}
+function withTarget(resolution, source, ownerKeyEnv) {
 	if (resolution.sourceId === null || resolution.mode === null) return resolution;
 	return {
 		...resolution,
-		key: `${resolution.sourceId}:${resolution.mode}`
+		key: instanceTargetKey(source, {
+			...resolution,
+			sourceId: resolution.sourceId,
+			mode: resolution.mode
+		}, ownerKeyEnv)
 	};
 }
 /**
@@ -474,10 +611,11 @@ function withTarget(resolution) {
 * for starts working without touching the settings page.
 */
 function resolveProvider(input) {
+	const ownerKeyEnv = input.ownerKeyEnv;
 	const entry = Object.hasOwn(input.config.providers, input.provider) ? input.config.providers[input.provider] : void 0;
 	const accountMode = entry?.mode === "account" || (entry?.mode ?? "auto") === "auto" && input.provider === "deepseek-account";
 	let sourceId = entry?.sourceId ?? suggestSourceId(input.provider, accountMode ? void 0 : entry?.baseUrl ?? input.endpointHint) ?? null;
-	const declared = originOf(input.endpointHint);
+	const declared = originOf$3(input.endpointHint);
 	const explicitBaseUrl = entry?.baseUrl;
 	const baseUrl = explicitBaseUrl ?? declared;
 	const apiKeyRef = entry?.apiKeyRef;
@@ -509,15 +647,48 @@ function resolveProvider(input) {
 		mode: null,
 		reason: "unknown-source"
 	};
-	if (entry?.mode === "admin" && sourceId === "openai" && source.modes.includes("admin")) return withTarget({
-		provider: input.provider,
-		sourceId,
-		mode: "admin",
-		reason: "configured",
-		baseUrl: "https://api.openai.com",
-		baseUrlPinned: true,
-		...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
-	});
+	if (entry?.mode === "admin" && source.modes.includes("admin")) {
+		if (source.adminEditableBaseUrl !== true) return withTarget({
+			provider: input.provider,
+			sourceId,
+			mode: "admin",
+			reason: "configured",
+			...source.defaultBaseUrl.admin === void 0 ? {} : { baseUrl: source.defaultBaseUrl.admin },
+			baseUrlPinned: true,
+			...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
+		}, source, ownerKeyEnv);
+		if (source.adminOfficialOrigins !== void 0 && source.adminOfficialOrigins.length > 0) {
+			const requestedOrigin = originOf$3(entry.baseUrl ?? input.endpointHint);
+			const mappedOrigin = requestedOrigin === void 0 ? void 0 : source.adminOriginMap?.[requestedOrigin] ?? requestedOrigin;
+			const adminBaseUrl = mappedOrigin !== void 0 && source.adminOfficialOrigins.includes(mappedOrigin) ? mappedOrigin : source.defaultBaseUrl.admin;
+			return withTarget({
+				provider: input.provider,
+				sourceId,
+				mode: "admin",
+				reason: "configured",
+				...adminBaseUrl === void 0 ? {} : { baseUrl: adminBaseUrl },
+				baseUrlPinned: true,
+				...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
+			}, source, ownerKeyEnv);
+		}
+		const adminBaseUrl = entry.baseUrl ?? input.endpointHint;
+		if (adminBaseUrl === void 0 || adminBaseUrl.trim() === "") return {
+			provider: input.provider,
+			sourceId,
+			mode: null,
+			reason: "needs-endpoint"
+		};
+		return withTarget({
+			provider: input.provider,
+			sourceId,
+			mode: "admin",
+			reason: "configured",
+			baseUrl: adminBaseUrl,
+			baseUrlPinned: true,
+			...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef },
+			...entry.userId === void 0 ? {} : { userId: entry.userId }
+		}, source, ownerKeyEnv);
+	}
 	if (entry?.mode === "admin") return {
 		...base,
 		sourceId,
@@ -542,7 +713,7 @@ function resolveProvider(input) {
 			sourceId,
 			mode: entry.mode,
 			reason: "configured"
-		});
+		}, source, ownerKeyEnv);
 	}
 	if (source.requiresBaseUrl && baseUrl === void 0) return {
 		...base,
@@ -550,7 +721,7 @@ function resolveProvider(input) {
 		mode: null,
 		reason: "needs-endpoint"
 	};
-	const mode = sourceId === "deepseek" && input.provider === "deepseek-account" ? "account" : sourceId === "kimi" ? kimiMode(input.provider, baseUrl) : source.modes.find((mode) => mode !== "admin");
+	const mode = autoModeFor(source, input.provider, baseUrl);
 	if (mode === void 0 || !source.modes.includes(mode)) return {
 		...base,
 		sourceId,
@@ -562,7 +733,7 @@ function resolveProvider(input) {
 		sourceId,
 		mode,
 		reason: "auto"
-	});
+	}, source, ownerKeyEnv);
 }
 // src/host/sources/kimi.ts
 const MOONSHOT_BASE_URL = "https://api.moonshot.cn";
@@ -576,7 +747,7 @@ const WINDOW_RANK$2 = {
 	month: 3,
 	"month-code": 4
 };
-function asRecord$6(value) {
+function asRecord$11(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
 function firstFinite(candidates) {
@@ -624,9 +795,9 @@ function sortWindows$2(windows) {
 }
 /** `GET /v1/users/me/balance` — pay-as-you-go wallet, CNY. */
 function parseMoonshotBalance(payload) {
-	const root = asRecord$6(payload);
+	const root = asRecord$11(payload);
 	rejectErrorEnvelope(root);
-	const nested = root === void 0 ? void 0 : asRecord$6(root.data);
+	const nested = root === void 0 ? void 0 : asRecord$11(root.data);
 	const value = firstFinite([
 		root?.available_balance,
 		root?.balance,
@@ -652,18 +823,18 @@ function rejectErrorEnvelope(root) {
 * official client reads ratio pools in `usages` (see docs/adapters.md).
 */
 function parseKimiCodeUsage(payload) {
-	const root = asRecord$6(payload);
+	const root = asRecord$11(payload);
 	if (root === void 0) throw new SourceError("parse", "Kimi Code usage response is not a JSON object");
 	rejectErrorEnvelope(root);
 	const found = /* @__PURE__ */ new Map();
-	const usages = asRecord$6(root.usages);
+	const usages = asRecord$11(root.usages);
 	for (const [field, id] of [
 		["limit_5h", "5h"],
 		["limit_7d", "7d"],
 		["limit_month_total", "month"],
 		["limit_month_code", "month-code"]
 	]) {
-		const pool = asRecord$6(usages?.[field]);
+		const pool = asRecord$11(usages?.[field]);
 		const ratio = toFiniteNumber(pool?.used_ratio);
 		if (ratio === void 0 || ratio < 0) continue;
 		const usedPercent = clampPercent(Math.min(1, ratio) * 100);
@@ -677,7 +848,7 @@ function parseKimiCodeUsage(payload) {
 			resetsAt
 		});
 	}
-	const usage = asRecord$6(root.usage);
+	const usage = asRecord$11(root.usage);
 	if (usage !== void 0) {
 		const usedPercent = percentFrom(usage);
 		if (usedPercent !== null && !found.has("7d")) {
@@ -694,12 +865,12 @@ function parseKimiCodeUsage(payload) {
 	}
 	const limits = Array.isArray(root.limits) ? root.limits : [];
 	for (const raw of limits) {
-		const row = asRecord$6(raw);
-		const detail = row === void 0 ? void 0 : asRecord$6(row.detail);
+		const row = asRecord$11(raw);
+		const detail = row === void 0 ? void 0 : asRecord$11(row.detail);
 		if (detail === void 0) continue;
 		const usedPercent = percentFrom(detail);
 		if (usedPercent === null) continue;
-		const id = windowIdFrom(asRecord$6(row?.window));
+		const id = windowIdFrom(asRecord$11(row?.window));
 		if (id === void 0 || found.has(id)) continue;
 		const resetsAt = normalizeResetAt(detail.resetTime ?? detail.reset_at ?? detail.resetsAt);
 		found.set(id, resetsAt === void 0 ? {
@@ -732,6 +903,10 @@ const kimi = {
 			"KIMI_API_KEY",
 			"MOONSHOT_API_KEY"
 		] : ["MOONSHOT_API_KEY", "KIMI_API_KEY"];
+	},
+	officialOrigins: {
+		api: ["https://api.moonshot.cn", "https://api.moonshot.ai"],
+		"coding-plan": ["https://api.kimi.com", "https://api.kimi.ai"]
 	},
 	defaultBaseUrl(mode) {
 		return mode === "coding-plan" ? KIMI_CODE_BASE_URL : MOONSHOT_BASE_URL;
@@ -772,7 +947,7 @@ const BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Appl
 function endpointOrigin(value) {
 	return (normalizeBaseUrl(value) ?? DEFAULT_BASE_URL$1).replace(/\/zen\/go(?:\/v\d+)?(?:\/usage)?$/i, "");
 }
-function asRecord$5(value) {
+function asRecord$10(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
 /**
@@ -786,13 +961,13 @@ const WINDOW_IDS = [
 	["monthly", "30d"]
 ];
 function parseUsage(payload) {
-	const root = asRecord$5(payload);
+	const root = asRecord$10(payload);
 	if (root === void 0) throw new SourceError("parse", "OpenCode usage response is not a JSON object");
-	const usage = asRecord$5(root.usage) ?? asRecord$5(asRecord$5(root.data)?.usage);
+	const usage = asRecord$10(root.usage) ?? asRecord$10(asRecord$10(root.data)?.usage);
 	if (usage === void 0) throw new SourceError("parse", "OpenCode usage response carries no usage windows");
 	const windows = [];
 	for (const [key, id] of WINDOW_IDS) {
-		const entry = asRecord$5(usage[key]);
+		const entry = asRecord$10(usage[key]);
 		if (entry === void 0) continue;
 		const percent = toFiniteNumber(entry.percent);
 		if (percent === void 0) continue;
@@ -984,6 +1159,249 @@ async function readOpenAICosts(input, fetchPage, signal) {
 		throw new SourceError(error instanceof SourceError ? error.kind : "network", "OpenAI organization costs request failed");
 	}
 }
+// src/host/sources/newapi.ts
+/**
+* New API (and compatible One API forks) speaks two different usage dialects on
+* the same origin:
+*
+* - `api` (inference key): OpenAI-style billing endpoints
+*   `/dashboard/billing/subscription` (`hard_limit_usd`, USD) and
+*   `/dashboard/billing/usage` (`total_usage`, cents). These describe **this
+*   key's allowance**, not the whole site wallet. `hard_limit_usd >= 1e8` is New
+*   API's "unlimited" sentinel — we never turn it into a fake balance, and report
+*   the used amount instead.
+* - `admin` (explicit access token + numeric user ID): `/api/user/self` reports
+*   the **account wallet** (`quota` in site quota units). `/api/status` (public)
+*   supplies `quota_per_unit` and the display currency/exchange rate so a CNY
+*   site or a custom `quota_per_unit` is not mislabeled as 500000-per-USD.
+*/
+const DEFAULT_QUOTA_PER_UNIT = 5e5;
+const UNLIMITED_HARD_LIMIT_USD = 1e8;
+const USER_ID_PATTERN = /^\d{1,20}$/;
+const DEFAULT_NEW_API_POLICY = {
+	quotaPerUnit: DEFAULT_QUOTA_PER_UNIT,
+	currency: "USD",
+	usdRate: 1
+};
+function asRecord$9(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function isFiniteNumber(value) {
+	if (typeof value === "number") return Number.isFinite(value) ? value : void 0;
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : void 0;
+	}
+}
+/**
+* Instance base URL for New API endpoints: keeps a sub-path deployment prefix
+* (e.g. `https://host/newapi`), strips trailing slashes and a trailing `/v1`, and
+* refuses official OpenAI so access tokens can never go there.
+*/
+function siteBase(baseUrl) {
+	if (baseUrl === void 0 || baseUrl.trim() === "") throw new SourceError("config", "New API requires the endpoint of your instance");
+	let url;
+	try {
+		url = new URL(baseUrl.trim());
+	} catch {
+		throw new SourceError("config", "Invalid New API endpoint URL");
+	}
+	if (url.protocol !== "https:" && url.protocol !== "http:") throw new SourceError("config", "New API endpoint must use HTTP(S)");
+	if (url.hostname.replace(/\.$/, "") === "api.openai.com") throw new SourceError("config", "Official OpenAI endpoints are not a New API source");
+	const path = url.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
+	return `${url.origin}${path}`;
+}
+/**
+* Narrow auth-only patterns for New API's HTTP-200 `{ success: false, message }`
+* envelope (e.g. "未登录" / unauthorized). Matched ONLY to pick the failure kind
+* and the Bearer retry; the server message itself is never echoed.
+*/
+function isAuthEnvelopeMessage(value) {
+	if (typeof value !== "string") return false;
+	return /未登录|登录已过期|无权进行此操作|unauthorized|invalid access token|access token is invalid|authentication required/i.test(value);
+}
+function parseNewApiStatusPolicy(payload) {
+	const root = asRecord$9(payload);
+	if (root === void 0 || root.success === false) throw new SourceError("parse", "Invalid New API status response");
+	const data = asRecord$9(root.data) ?? root;
+	const rawUnit = isFiniteNumber(data.quota_per_unit);
+	const quotaPerUnit = rawUnit !== void 0 && rawUnit > 0 ? rawUnit : DEFAULT_QUOTA_PER_UNIT;
+	const displayType = data.quota_display_type;
+	if (displayType === void 0 || displayType === "USD") return {
+		quotaPerUnit,
+		currency: "USD",
+		usdRate: 1
+	};
+	if (displayType === "CNY") {
+		const rawRate = isFiniteNumber(data.usd_exchange_rate);
+		if (rawRate === void 0 || rawRate <= 0) throw new SourceError("parse", "New API CNY status is missing a valid usd_exchange_rate");
+		return {
+			quotaPerUnit,
+			currency: "CNY",
+			usdRate: rawRate
+		};
+	}
+	throw new SourceError("parse", "Unsupported New API quota_display_type");
+}
+/** Pure parser for `/api/user/self` account wallet given a site's unit policy. */
+function parseNewApiAccount(payload, policy = DEFAULT_NEW_API_POLICY) {
+	const root = asRecord$9(payload);
+	if (root === void 0) throw new SourceError("parse", "New API user response is not a JSON object");
+	if (root.success === false) {
+		const authFailure = isAuthEnvelopeMessage(root.message ?? root.msg);
+		throw new SourceError(authFailure ? "auth" : "http", authFailure ? "New API access token rejected" : "New API account query returned an error");
+	}
+	const quota = isFiniteNumber((asRecord$9(root.data) ?? root).quota);
+	if (quota === void 0) throw new SourceError("parse", "New API user response is missing quota");
+	const amount = quota / policy.quotaPerUnit * policy.usdRate;
+	if (!Number.isFinite(amount)) throw new SourceError("parse", "New API account balance is not finite");
+	return {
+		balances: [{
+			amount,
+			currency: policy.currency
+		}],
+		windows: []
+	};
+}
+/** Pure merger for the two billing payloads of one inference key. */
+function parseNewApiToken(subscriptionPayload, usagePayload) {
+	const subscription = asRecord$9(subscriptionPayload);
+	const usage = asRecord$9(usagePayload);
+	if (subscription === void 0 || usage === void 0) throw new SourceError("parse", "New API billing responses must be JSON objects");
+	const envelopeMessage = subscription.message ?? subscription.msg ?? usage.message ?? usage.msg;
+	if (subscription.success === false || usage.success === false || subscription.error != null || usage.error != null) {
+		if (isAuthEnvelopeMessage(envelopeMessage)) throw new SourceError("auth", "New API key rejected");
+		throw new SourceError("http", "New API billing query returned an error");
+	}
+	const hardLimit = isFiniteNumber(subscription.hard_limit_usd);
+	const totalUsageCents = isFiniteNumber(usage.total_usage);
+	if (hardLimit === void 0 || totalUsageCents === void 0) throw new SourceError("parse", "New API billing response is missing hard_limit_usd or total_usage");
+	const used = totalUsageCents / 100;
+	if (!Number.isFinite(used)) throw new SourceError("parse", "New API key usage is not finite");
+	if (hardLimit >= UNLIMITED_HARD_LIMIT_USD) return {
+		balances: [],
+		windows: [],
+		tokenUsage: {
+			amount: used,
+			currency: "USD"
+		}
+	};
+	return {
+		balances: [{
+			amount: hardLimit - used,
+			currency: "USD"
+		}],
+		windows: []
+	};
+}
+function userRequest(base, accessToken, userId, bearer) {
+	return {
+		url: `${base}/api/user/self`,
+		headers: {
+			authorization: bearer ? `Bearer ${accessToken}` : accessToken,
+			"New-Api-User": userId,
+			accept: "application/json"
+		},
+		redirect: "error"
+	};
+}
+function billingRequest(base, prefix, resource, apiKey) {
+	return {
+		url: `${base}${prefix}/dashboard/billing/${resource}`,
+		headers: {
+			authorization: `Bearer ${apiKey}`,
+			accept: "application/json"
+		},
+		redirect: "error"
+	};
+}
+function ensureActive$1(signal) {
+	if (signal?.aborted === true) throw new SourceError("network", "request aborted");
+}
+function isHttp404(error) {
+	return error instanceof SourceError && error.kind === "http" && error.message === "HTTP 404";
+}
+function isAuthFailure(error) {
+	return error instanceof SourceError && error.kind === "auth";
+}
+/**
+* Multi-request New API read executed through the host's bounded fetch callback
+* (shared deadline, `redirect: 'error'`, 1 MiB cap, abort propagation, safe JSON
+* errors). Pure payload interpretation lives in the parsers above.
+*/
+async function readNewApiUsage(input, fetchPage, signal) {
+	ensureActive$1(signal);
+	try {
+		const base = siteBase(input.baseUrl);
+		if (input.mode === "admin") {
+			const accessToken = input.apiKey.trim();
+			const userId = input.userId?.trim() ?? "";
+			if (accessToken === "") throw new SourceError("config", "New API access token is required for admin mode");
+			if (!USER_ID_PATTERN.test(userId)) throw new SourceError("config", "New API user ID must be digits");
+			const statusPayload = await fetchPage({
+				url: `${base}/api/status`,
+				headers: { accept: "application/json" },
+				redirect: "error"
+			});
+			ensureActive$1(signal);
+			const policy = parseNewApiStatusPolicy(statusPayload);
+			try {
+				const payload = await fetchPage(userRequest(base, accessToken, userId, false));
+				ensureActive$1(signal);
+				return parseNewApiAccount(payload, policy);
+			} catch (error) {
+				ensureActive$1(signal);
+				if (!isAuthFailure(error)) throw error;
+			}
+			const retryPayload = await fetchPage(userRequest(base, accessToken, userId, true));
+			ensureActive$1(signal);
+			return parseNewApiAccount(retryPayload, policy);
+		}
+		for (const prefix of ["", "/v1"]) {
+			ensureActive$1(signal);
+			try {
+				const subscription = await fetchPage(billingRequest(base, prefix, "subscription", input.apiKey));
+				ensureActive$1(signal);
+				const usage = await fetchPage(billingRequest(base, prefix, "usage", input.apiKey));
+				ensureActive$1(signal);
+				return parseNewApiToken(subscription, usage);
+			} catch (error) {
+				ensureActive$1(signal);
+				if (!isHttp404(error) || prefix === "/v1") throw error;
+			}
+		}
+		throw new SourceError("http", "New API billing endpoint not found");
+	} catch (error) {
+		ensureActive$1(signal);
+		if (error instanceof SourceError) throw error;
+		throw new SourceError("network", "New API request failed");
+	}
+}
+const newapi = {
+	id: "newapi",
+	displayName: "New API",
+	modes: ["api", "admin"],
+	requiresBaseUrl: true,
+	adminEditableBaseUrl: true,
+	adminRequiresUserId: true,
+	credentialRefs: (mode) => mode === "admin" ? [] : ["NEW_API_API_KEY"],
+	defaultBaseUrl: () => void 0,
+	request(input) {
+		const base = siteBase(input.baseUrl);
+		if (input.mode === "admin") {
+			const userId = input.userId?.trim() ?? "";
+			if (!USER_ID_PATTERN.test(userId)) throw new SourceError("config", "New API user ID must be digits");
+			return userRequest(base, input.apiKey, userId, false);
+		}
+		return billingRequest(base, "", "subscription", input.apiKey);
+	},
+	parse(payload, mode, _input) {
+		if (mode === "admin") return parseNewApiAccount(payload, DEFAULT_NEW_API_POLICY);
+		const root = asRecord$9(payload);
+		if (root === void 0 || !("subscription" in root) || !("usage" in root)) throw new SourceError("parse", "New API key mode expects combined subscription and usage payloads");
+		return parseNewApiToken(root.subscription, root.usage);
+	}
+};
 // src/host/sources/openrouter.ts
 /**
 * `GET https://openrouter.ai/api/v1/credits` answers `{ "data": { "total_credits": 20,
@@ -1009,7 +1427,7 @@ const DEFAULT_BASE_URL = "https://openrouter.ai";
 const CREDITS_PATH = "/api/v1/credits";
 const KEY_PATH = "/api/v1/key";
 const FREE_WINDOW_ID = "free-day";
-function asRecord$4(value) {
+function asRecord$8(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
 /** The origin the credits path hangs off, whether given as origin, `…/api` or `…/api/v1`. */
@@ -1029,7 +1447,7 @@ function remainingCredits(data) {
 }
 /** Daily free-model request quota, normalized to a one-day window. */
 function freeRequestWindows(payload, now) {
-	const free = asRecord$4(asRecord$4(asRecord$4(payload)?.data)?.free_model_daily_requests);
+	const free = asRecord$8(asRecord$8(asRecord$8(payload)?.data)?.free_model_daily_requests);
 	const used = toFiniteNumber(free?.used);
 	const limit = toFiniteNumber(free?.limit);
 	if (free === void 0 || used === void 0 || limit === void 0 || used < 0 || limit <= 0) throw new SourceError("parse", "OpenRouter key response carries no usable free_model_daily_requests");
@@ -1074,7 +1492,7 @@ const openrouter = {
 		}];
 	},
 	parse(payload) {
-		const data = asRecord$4(asRecord$4(payload)?.data);
+		const data = asRecord$8(asRecord$8(payload)?.data);
 		const remaining = data === void 0 ? void 0 : remainingCredits(data);
 		if (remaining === void 0 || !Number.isFinite(remaining)) throw new SourceError("parse", "OpenRouter credits response carries no usable total_credits / total_usage");
 		return {
@@ -1082,6 +1500,512 @@ const openrouter = {
 				amount: remaining,
 				currency: "USD"
 			}],
+			windows: []
+		};
+	}
+};
+// src/host/sources/siliconflow.ts
+const CN_BASE_URL$2 = "https://api.siliconflow.cn";
+const GLOBAL_BASE_URL$2 = "https://api.siliconflow.com";
+const USER_INFO_PATH = "/v1/user/info";
+function asRecord$7(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function originOf$2(value) {
+	if (value === void 0) return void 0;
+	try {
+		return new URL(value).origin;
+	} catch {
+		return;
+	}
+}
+function baseOf$1(baseUrl) {
+	return originOf$2(baseUrl) ?? CN_BASE_URL$2;
+}
+function infoRequest(base, apiKey) {
+	return {
+		url: `${base}${USER_INFO_PATH}`,
+		headers: {
+			authorization: `Bearer ${apiKey}`,
+			accept: "application/json"
+		}
+	};
+}
+function currencyFor$1(input, data) {
+	if (typeof data.currency === "string" && data.currency.trim() !== "") return data.currency.trim().toUpperCase();
+	const origin = originOf$2(input?.requestUrl ?? input?.baseUrl);
+	return (origin === void 0 ? "" : new URL(origin).hostname) === "api.siliconflow.com" ? "USD" : "CNY";
+}
+/** SiliconFlow pay-as-you-go account balance (`GET /v1/user/info`). */
+const siliconflow = {
+	id: "siliconflow",
+	displayName: "SiliconFlow",
+	modes: ["api"],
+	credentialRefs: () => ["SILICONFLOW_API_KEY"],
+	defaultBaseUrl: () => CN_BASE_URL$2,
+	request(input) {
+		return infoRequest(baseOf$1(input.baseUrl), input.apiKey);
+	},
+	fallbackRequests(input) {
+		if (input.pinnedBaseUrl === true) return [];
+		const primary = baseOf$1(input.baseUrl);
+		if (primary !== CN_BASE_URL$2 && primary !== GLOBAL_BASE_URL$2) return [];
+		return [infoRequest(primary === GLOBAL_BASE_URL$2 ? CN_BASE_URL$2 : GLOBAL_BASE_URL$2, input.apiKey)];
+	},
+	parse(payload, _mode, input) {
+		const root = asRecord$7(payload);
+		if (root === void 0) throw new SourceError("parse", "SiliconFlow user info response is not a JSON object");
+		const data = asRecord$7(root.data);
+		if (data === void 0) throw new SourceError("parse", "SiliconFlow response is missing data");
+		const amount = data.totalBalance !== void 0 ? toNumber$3(data.totalBalance) : toNumber$3(data.balance);
+		if (amount === void 0) throw new SourceError("parse", "SiliconFlow response carries no usable balance");
+		return {
+			balances: [{
+				amount,
+				currency: currencyFor$1(input, data)
+			}],
+			windows: []
+		};
+	}
+};
+function toNumber$3(value) {
+	if (typeof value === "number") return Number.isFinite(value) ? value : void 0;
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : void 0;
+	}
+}
+// src/host/sources/minimax.ts
+const CN_PLAN_BASE = "https://api.minimaxi.com";
+const GLOBAL_PLAN_BASE = "https://api.minimax.io";
+const CN_ADMIN_ORIGIN = "https://api.minimax.cn";
+const GLOBAL_ADMIN_ORIGIN = "https://api.minimax.io";
+const ADMIN_ORIGINS = [CN_ADMIN_ORIGIN, GLOBAL_ADMIN_ORIGIN];
+const PLAN_REMAINS_PATH = "/v1/api/openplatform/coding_plan/remains";
+const ADMIN_BALANCE_PATH = "/v1/admin/balance";
+function asRecord$6(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function originOf$1(value) {
+	if (value === void 0) return void 0;
+	try {
+		return new URL(value).origin;
+	} catch {
+		return;
+	}
+}
+function hostOf$1(value) {
+	const origin = originOf$1(value);
+	return origin === void 0 ? void 0 : new URL(origin).hostname;
+}
+/**
+* Pay-as-you-go keys (`sk-api-`) answer the coding-plan endpoint with a fake
+* "100% remaining" window whose start is the query instant, so refuse them
+* before any HTTP request is built (Admin balance needs a separate Admin key).
+*/
+function assertPlanKey(apiKey) {
+	if (apiKey.trim().startsWith("sk-api-")) throw new SourceError("config", "MiniMax pay-as-you-go keys (sk-api-) have no plan quota; use Admin mode with an Admin Key for balance");
+}
+/**
+* Official endpoint resolution: regional official hosts map to the documented
+* coding-plan host (domestic `api.minimaxi.com`, international `api.minimax.io`).
+* A non-official custom origin is kept as-is so an owner's key is never re-sent
+* to an official host behind their back.
+*/
+function planTarget(baseUrl) {
+	const origin = originOf$1(baseUrl);
+	if (origin === GLOBAL_PLAN_BASE) return {
+		base: GLOBAL_PLAN_BASE,
+		mirror: CN_PLAN_BASE
+	};
+	if (origin === void 0 || origin === CN_PLAN_BASE || origin === "https://api.minimax.cn") return {
+		base: CN_PLAN_BASE,
+		mirror: GLOBAL_PLAN_BASE
+	};
+	return { base: origin };
+}
+function planRequest(base, apiKey) {
+	return {
+		url: `${base}${PLAN_REMAINS_PATH}`,
+		headers: {
+			authorization: `Bearer ${apiKey}`,
+			accept: "application/json",
+			"content-type": "application/json"
+		}
+	};
+}
+function adminRequest(input) {
+	const origin = originOf$1(input.baseUrl);
+	return {
+		url: `${origin !== void 0 && ADMIN_ORIGINS.includes(origin) ? origin : GLOBAL_ADMIN_ORIGIN}${ADMIN_BALANCE_PATH}`,
+		headers: {
+			authorization: `Bearer ${input.apiKey}`,
+			accept: "application/json"
+		},
+		redirect: "error"
+	};
+}
+function toNumber$2(value) {
+	if (typeof value === "number") return Number.isFinite(value) ? value : void 0;
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : void 0;
+	}
+}
+function parsePlanWindows(payload) {
+	const root = asRecord$6(payload);
+	if (root === void 0) throw new SourceError("parse", "MiniMax plan response is not a JSON object");
+	const baseResp = asRecord$6(root.base_resp);
+	if (baseResp !== void 0) {
+		const statusCode = toNumber$2(baseResp.status_code);
+		if (statusCode !== void 0 && statusCode !== 0) throw new SourceError("http", `MiniMax plan API error ${statusCode}`);
+	}
+	const general = (Array.isArray(root.model_remains) ? root.model_remains : []).map(asRecord$6).find((item) => item?.model_name === "general");
+	if (general === void 0) throw new SourceError("parse", "MiniMax plan response has no general model quota");
+	const windows = [];
+	const intervalRemaining = toNumber$2(general.current_interval_remaining_percent);
+	if (intervalRemaining !== void 0) {
+		const resetsAt = normalizeResetAt(general.end_time);
+		windows.push({
+			id: "5h",
+			usedPercent: clampPercent(100 - intervalRemaining),
+			...resetsAt === void 0 ? {} : { resetsAt }
+		});
+	}
+	const weeklyStatus = toNumber$2(general.current_weekly_status);
+	const weeklyRemaining = toNumber$2(general.current_weekly_remaining_percent);
+	if ((weeklyStatus === 1 || weeklyStatus === 2) && weeklyRemaining !== void 0) {
+		const resetsAt = normalizeResetAt(general.weekly_end_time);
+		windows.push({
+			id: "7d",
+			usedPercent: clampPercent(100 - weeklyRemaining),
+			...resetsAt === void 0 ? {} : { resetsAt }
+		});
+	}
+	if (windows.length === 0) throw new SourceError("parse", "MiniMax plan response contains no usable quota window");
+	return windows;
+}
+function parseAdminBalance(payload, input) {
+	const root = asRecord$6(payload);
+	if (root === void 0) throw new SourceError("parse", "MiniMax balance response is not a JSON object");
+	const baseResp = asRecord$6(root.base_resp);
+	if (baseResp !== void 0) {
+		const statusCode = toNumber$2(baseResp.status_code);
+		if (statusCode !== void 0 && statusCode !== 0) throw new SourceError("http", `MiniMax balance API error ${statusCode}`);
+	}
+	const amount = toNumber$2(root.available_amount);
+	if (amount === void 0) throw new SourceError("parse", "MiniMax balance response is missing available_amount");
+	const currency = typeof root.currency === "string" && root.currency.trim() !== "" ? root.currency.trim().toUpperCase() : hostOf$1(input?.requestUrl ?? input?.baseUrl) === CN_ADMIN_ORIGIN.replace("https://", "") ? "CNY" : "USD";
+	const toppedUp = toNumber$2(root.cash_balance);
+	const granted = toNumber$2(root.voucher_balance);
+	return {
+		balances: [{
+			amount,
+			currency,
+			...granted === void 0 ? {} : { granted },
+			...toppedUp === void 0 ? {} : { toppedUp }
+		}],
+		windows: []
+	};
+}
+const minimax = {
+	id: "minimax",
+	displayName: "MiniMax",
+	modes: ["coding-plan", "admin"],
+	credentialRefs: (mode) => mode === "admin" ? [] : ["MINIMAX_API_KEY"],
+	defaultBaseUrl: (mode) => mode === "admin" ? GLOBAL_ADMIN_ORIGIN : CN_PLAN_BASE,
+	officialOrigins: { "coding-plan": [
+		"https://api.minimaxi.com",
+		"https://api.minimax.cn",
+		"https://api.minimax.io"
+	] },
+	adminEditableBaseUrl: true,
+	adminOfficialOrigins: ADMIN_ORIGINS,
+	adminOriginMap: { "https://api.minimaxi.com": CN_ADMIN_ORIGIN },
+	request(input) {
+		if (input.mode === "admin") return adminRequest(input);
+		assertPlanKey(input.apiKey);
+		return planRequest(planTarget(input.baseUrl).base, input.apiKey);
+	},
+	fallbackRequests(input) {
+		if (input.mode === "admin" || input.pinnedBaseUrl === true || input.apiKey.trim().startsWith("sk-api-")) return [];
+		const target = planTarget(input.baseUrl);
+		return target.mirror === void 0 ? [] : [planRequest(target.mirror, input.apiKey)];
+	},
+	parse(payload, mode, input) {
+		if (mode === "admin") return parseAdminBalance(payload, input);
+		return {
+			balances: [],
+			windows: parsePlanWindows(payload)
+		};
+	}
+};
+// src/host/sources/stepfun.ts
+const CN_BASE_URL$1 = "https://api.stepfun.com";
+const GLOBAL_BASE_URL$1 = "https://api.stepfun.ai";
+function asRecord$5(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function originOf(value) {
+	if (value === void 0) return void 0;
+	try {
+		return new URL(value).origin;
+	} catch {
+		return;
+	}
+}
+function baseOf(baseUrl) {
+	return originOf(baseUrl) ?? CN_BASE_URL$1;
+}
+function requestFor(base, mode, apiKey) {
+	return {
+		url: `${base}${mode === "coding-plan" ? "/step_plan/v1/usage" : "/v1/accounts"}`,
+		headers: {
+			authorization: `Bearer ${apiKey}`,
+			accept: "application/json"
+		}
+	};
+}
+function nonNegative(value) {
+	const parsed = toNumber$1(value);
+	return parsed !== void 0 && parsed >= 0 ? parsed : void 0;
+}
+function toNumber$1(value) {
+	if (typeof value === "number") return Number.isFinite(value) ? value : void 0;
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : void 0;
+	}
+}
+/** Step Plan 0..100 `used_percent` is already a percentage (0.5 means 0.5%, not 50%). */
+function stepPercent(value) {
+	const parsed = toNumber$1(value);
+	return parsed !== void 0 && parsed >= 0 && parsed <= 100 ? clampPercent(parsed) : void 0;
+}
+function positiveMs(value) {
+	const ms = toNumber$1(value);
+	return ms !== void 0 && ms > 0 ? ms : void 0;
+}
+function currencyFor(baseUrl, root) {
+	if (typeof root.currency === "string" && root.currency.trim() !== "") return root.currency.trim().toUpperCase();
+	return hostOf(baseUrl) === "api.stepfun.ai" ? "USD" : "CNY";
+}
+function hostOf(value) {
+	const origin = originOf(value);
+	return origin === void 0 ? void 0 : new URL(origin).hostname;
+}
+function parseAccounts(payload, input) {
+	const root = asRecord$5(payload);
+	if (root === void 0) throw new SourceError("parse", "StepFun account response is not a JSON object");
+	const balance = toNumber$1(root.balance);
+	if (balance === void 0) throw new SourceError("parse", "StepFun account response is missing balance");
+	const toppedUp = toNumber$1(root.total_cash_balance);
+	const granted = toNumber$1(root.total_voucher_balance);
+	return {
+		balances: [{
+			amount: balance,
+			currency: currencyFor(input?.requestUrl ?? input?.baseUrl, root),
+			...granted === void 0 ? {} : { granted },
+			...toppedUp === void 0 ? {} : { toppedUp }
+		}],
+		windows: []
+	};
+}
+function bucketWindows(buckets, fallbackReset) {
+	if (!Array.isArray(buckets)) return void 0;
+	const aggregate = (type) => {
+		let total = 0;
+		let remaining = 0;
+		let count = 0;
+		let singlePercent;
+		let resetMs;
+		for (const raw of buckets) {
+			const entry = asRecord$5(raw);
+			if (entry === void 0 || entry.type !== type) continue;
+			const t = nonNegative(entry.total);
+			const r = nonNegative(entry.remaining);
+			if (t === void 0 || r === void 0) continue;
+			count += 1;
+			total += t;
+			remaining += r;
+			singlePercent = count === 1 ? stepPercent(entry.used_percent) : void 0;
+			const candidateReset = positiveMs(entry.resets_at_ms) ?? positiveMs(entry.expires_at_ms);
+			if (candidateReset !== void 0) resetMs = resetMs === void 0 ? candidateReset : Math.min(resetMs, candidateReset);
+		}
+		return count === 0 ? void 0 : {
+			total,
+			remaining,
+			count,
+			singlePercent,
+			resetMs
+		};
+	};
+	const primary = aggregate("subscription") ?? aggregate("topup");
+	if (primary === void 0) return void 0;
+	const usedPercent = primary.singlePercent ?? (primary.total > 0 ? clampPercent(Math.max(0, primary.total - primary.remaining) / primary.total * 100) : void 0);
+	if (usedPercent === void 0) return void 0;
+	const resetsAt = primary.resetMs !== void 0 ? normalizeResetAt(primary.resetMs) : fallbackReset !== void 0 ? normalizeResetAt(fallbackReset) : void 0;
+	return {
+		id: "credits",
+		usedPercent,
+		...resetsAt === void 0 ? {} : { resetsAt }
+	};
+}
+function parseStepPlan(payload) {
+	const root = asRecord$5(payload);
+	if (root === void 0) throw new SourceError("parse", "Step Plan usage response is not a JSON object");
+	if ((root.schema_version === void 0 ? 1 : toNumber$1(root.schema_version)) !== 1) throw new SourceError("parse", "Unsupported Step Plan schema_version");
+	const plan = asRecord$5(root.plan);
+	const quota = asRecord$5(root.quota);
+	if (plan === void 0 || quota === void 0) throw new SourceError("parse", "Step Plan response is missing plan or quota");
+	const subscriptionExpires = positiveMs(asRecord$5(plan.subscription)?.expires_at_ms);
+	if (plan.family === "coding") {
+		const rawWindows = Array.isArray(quota.windows) ? quota.windows : [];
+		const found = /* @__PURE__ */ new Map();
+		for (const [sourceId, id] of [["five_hour", "5h"], ["weekly", "7d"]]) {
+			const entry = rawWindows.map(asRecord$5).find((item) => item?.id === sourceId && item.limited === true);
+			if (entry === void 0) continue;
+			const usedPercent = stepPercent(entry.used_percent);
+			if (usedPercent === void 0) continue;
+			const resetsAt = normalizeResetAt(entry.resets_at_ms);
+			found.set(id, {
+				id,
+				usedPercent,
+				...resetsAt === void 0 ? {} : { resetsAt }
+			});
+		}
+		const windows = [...found.values()];
+		if (windows.length === 0) throw new SourceError("parse", "Step Plan coding response has no usable quota window");
+		return {
+			balances: [],
+			windows
+		};
+	}
+	if (plan.family === "token") {
+		const window = bucketWindows(quota.credit_buckets, subscriptionExpires);
+		if (window === void 0) throw new SourceError("parse", "Step Plan token response has no usable credit buckets");
+		return {
+			balances: [],
+			windows: [window]
+		};
+	}
+	throw new SourceError("parse", "Step Plan account has no active plan");
+}
+const stepfun = {
+	id: "stepfun",
+	displayName: "StepFun",
+	modes: ["api", "coding-plan"],
+	credentialRefs: () => ["STEPFUN_API_KEY"],
+	defaultBaseUrl: () => CN_BASE_URL$1,
+	request(input) {
+		return requestFor(baseOf(input.baseUrl), input.mode, input.apiKey);
+	},
+	fallbackRequests(input) {
+		if (input.pinnedBaseUrl === true) return [];
+		const primary = baseOf(input.baseUrl);
+		if (primary !== CN_BASE_URL$1 && primary !== GLOBAL_BASE_URL$1) return [];
+		return [requestFor(primary === GLOBAL_BASE_URL$1 ? CN_BASE_URL$1 : GLOBAL_BASE_URL$1, input.mode, input.apiKey)];
+	},
+	parse(payload, mode, input) {
+		return mode === "coding-plan" ? parseStepPlan(payload) : parseAccounts(payload, input);
+	}
+};
+// src/host/sources/mimo.ts
+const PAYG_BASE_URL = "https://api.xiaomimimo.com";
+const TOKEN_PLAN_BASE_URL = "https://token-plan-cn.xiaomimimo.com";
+const BALANCE_PATH$1 = "/v1/platform/balance";
+const TOKEN_PLAN_PATH = "/v1/platform/token_plan";
+function asRecord$4(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function toNumber(value) {
+	if (typeof value === "number") return Number.isFinite(value) ? value : void 0;
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : void 0;
+	}
+}
+/** Prefer a funded CNY entry, then any funded entry, so unstable array order never flips the display. */
+function pickBalance(infos) {
+	if (!Array.isArray(infos)) return void 0;
+	const entries = [];
+	for (const raw of infos) {
+		const info = asRecord$4(raw);
+		if (info === void 0) continue;
+		const total = toNumber(info.total_available);
+		const frozen = toNumber(info.frozen_balance) ?? 0;
+		if (total === void 0) continue;
+		entries.push({
+			amount: total - frozen,
+			currency: typeof info.currency === "string" && info.currency.trim() !== "" ? info.currency.trim().toUpperCase() : "CNY"
+		});
+	}
+	if (entries.length === 0) return void 0;
+	const cny = (list) => list.find((entry) => entry.currency === "CNY");
+	const funded = entries.filter((entry) => entry.amount > 0);
+	return cny(funded) ?? funded[0] ?? cny(entries) ?? entries[0];
+}
+/**
+* `period.end_at` on the Token Plan endpoint is UTC formatted `YYYY-MM-DD HH:mm:ss`
+* without a timezone marker — appending `Z` prevents `Date.parse` treating it as
+* browser-local time.
+*/
+function parsePeriodEnd(value) {
+	if (typeof value === "string") {
+		const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?$/.exec(value.trim());
+		if (match !== null) {
+			const parsed = Date.parse(`${match[1]}T${match[2]}Z`);
+			if (Number.isFinite(parsed)) return parsed;
+		}
+	}
+	return normalizeResetAt(value);
+}
+function parseTokenPlan(payload) {
+	const root = asRecord$4(payload);
+	if (root === void 0) throw new SourceError("parse", "MiMo Token Plan response is not a JSON object");
+	const quota = asRecord$4(root.quota);
+	if (quota === void 0) throw new SourceError("parse", "MiMo Token Plan response is missing quota");
+	const total = toNumber(quota.total_credits);
+	if (total === void 0 || total <= 0) throw new SourceError("parse", "MiMo Token Plan quota total must be positive");
+	const directUsed = toNumber(quota.used_credits);
+	const remaining = toNumber(quota.remaining_credits);
+	const used = directUsed ?? (remaining === void 0 ? void 0 : total - remaining);
+	if (used === void 0) throw new SourceError("parse", "MiMo Token Plan response is missing used or remaining credits");
+	const resetsAt = parsePeriodEnd(asRecord$4(root.period)?.end_at);
+	return {
+		balances: [],
+		windows: [{
+			id: "credits",
+			usedPercent: clampPercent(used / total * 100),
+			...resetsAt === void 0 ? {} : { resetsAt }
+		}]
+	};
+}
+/** Xiaomi MiMo balances and Token Plan quota on fixed official hosts. */
+const mimo = {
+	id: "mimo",
+	displayName: "Xiaomi MiMo",
+	modes: ["api", "coding-plan"],
+	fixedBaseUrl: true,
+	credentialRefs: (mode) => mode === "coding-plan" ? ["MIMO_TOKEN_PLAN_API_KEY"] : ["MIMO_API_KEY", "XIAOMI_MIMO_API_KEY"],
+	defaultBaseUrl: (mode) => mode === "coding-plan" ? TOKEN_PLAN_BASE_URL : PAYG_BASE_URL,
+	request(input) {
+		return {
+			url: `${input.mode === "coding-plan" ? TOKEN_PLAN_BASE_URL : PAYG_BASE_URL}${input.mode === "coding-plan" ? TOKEN_PLAN_PATH : BALANCE_PATH$1}`,
+			headers: {
+				authorization: `Bearer ${input.apiKey}`,
+				accept: "application/json"
+			}
+		};
+	},
+	parse(payload, mode) {
+		if (mode === "coding-plan") return parseTokenPlan(payload);
+		const root = asRecord$4(payload);
+		if (root === void 0) throw new SourceError("parse", "MiMo balance response is not a JSON object");
+		const picked = pickBalance(root.balance_infos);
+		if (picked === void 0) throw new SourceError("parse", "MiMo balance response contains no usable balance_infos");
+		return {
+			balances: [picked],
 			windows: []
 		};
 	}
@@ -1364,6 +2288,7 @@ const volcengine = {
 const CN_BASE_URL = "https://open.bigmodel.cn";
 const GLOBAL_BASE_URL = "https://api.z.ai";
 const QUOTA_PATH = "/api/monitor/usage/quota/limit";
+const BALANCE_PATH = "/api/biz/account/query-customer-account-report";
 /** Display order for the windows we know; anything else keeps its insertion order after these. */
 const WINDOW_RANK = {
 	"5h": 0,
@@ -1521,6 +2446,50 @@ function quotaRequest(base, apiKey) {
 		}
 	};
 }
+function balanceOrigin(baseUrl) {
+	if (baseUrl !== void 0) try {
+		const url = new URL(baseUrl);
+		if (url.protocol === "https:" || url.protocol === "http:") return url.origin;
+	} catch {}
+	return CN_BASE_URL;
+}
+/** Mirrors are only tried on official regional hosts or when no base URL is set (never on custom relays). */
+function allowsOfficialMirror(baseUrl) {
+	if (baseUrl === void 0 || baseUrl.trim() === "") return true;
+	try {
+		const origin = new URL(baseUrl).origin;
+		return origin === CN_BASE_URL || origin === GLOBAL_BASE_URL;
+	} catch {
+		return false;
+	}
+}
+function balanceRequest(base, apiKey) {
+	return {
+		url: `${base}${BALANCE_PATH}`,
+		headers: {
+			authorization: `Bearer ${apiKey}`,
+			accept: "application/json"
+		}
+	};
+}
+function parseBalance(payload, input) {
+	const root = asRecord$1(payload);
+	if (root === void 0) throw new SourceError("parse", "z.ai balance response is not a JSON object");
+	const failure = errorEnvelope(root);
+	if (failure !== void 0) throw new SourceError(failure.kind, failure.message);
+	const data = asRecord$1(root.data) ?? root;
+	const amount = toFiniteNumber(data.availableBalance) ?? toFiniteNumber(data.balance);
+	if (amount === void 0) throw new SourceError("parse", "z.ai balance response carries no usable balance");
+	const origin = (input?.requestUrl ?? input?.baseUrl) !== void 0 ? balanceOrigin(input?.requestUrl ?? input?.baseUrl) : CN_BASE_URL;
+	const host = new URL(origin).hostname;
+	return {
+		balances: [{
+			amount,
+			currency: typeof data.currency === "string" && data.currency.trim() !== "" ? data.currency.trim().toUpperCase() : host.endsWith("bigmodel.cn") ? "CNY" : "USD"
+		}],
+		windows: []
+	};
+}
 // src/host/sources/index.ts
 /** Every data source shipped in v1, in the order the settings page lists them. */
 const ALL_SOURCES = [
@@ -1528,7 +2497,7 @@ const ALL_SOURCES = [
 	{
 		id: "zai",
 		displayName: "z.ai / GLM",
-		modes: ["coding-plan"],
+		modes: ["coding-plan", "api"],
 		credentialRefs: () => [
 			"ZAI_API_KEY",
 			"GLM_API_KEY",
@@ -1536,6 +2505,7 @@ const ALL_SOURCES = [
 		],
 		defaultBaseUrl: () => CN_BASE_URL,
 		request(input) {
+			if (input.mode === "api") return balanceRequest(balanceOrigin(input.baseUrl), input.apiKey);
 			return quotaRequest(normalizeBaseUrl(input.baseUrl) ?? CN_BASE_URL, input.apiKey);
 		},
 		/**
@@ -1544,10 +2514,12 @@ const ALL_SOURCES = [
 		* there to survive.
 		*/
 		fallbackRequests(input) {
-			if (input.pinnedBaseUrl === true) return [];
+			if (input.pinnedBaseUrl === true || !allowsOfficialMirror(input.baseUrl)) return [];
+			if (input.mode === "api") return [balanceRequest(balanceOrigin(input.baseUrl) === GLOBAL_BASE_URL ? CN_BASE_URL : GLOBAL_BASE_URL, input.apiKey)];
 			return [quotaRequest((normalizeBaseUrl(input.baseUrl) ?? CN_BASE_URL) === GLOBAL_BASE_URL ? CN_BASE_URL : GLOBAL_BASE_URL, input.apiKey)];
 		},
-		parse(payload, _mode) {
+		parse(payload, mode, input) {
+			if (mode === "api") return parseBalance(payload, input);
 			const root = asRecord$1(payload);
 			if (root === void 0) throw new SourceError("parse", "z.ai quota response is not a JSON object");
 			const failure = errorEnvelope(root);
@@ -1563,9 +2535,14 @@ const ALL_SOURCES = [
 	kimi,
 	opencode,
 	sub2api,
+	newapi,
 	openai,
 	volcengine,
-	openrouter
+	openrouter,
+	siliconflow,
+	minimax,
+	stepfun,
+	mimo
 ];
 function findSource(id) {
 	return ALL_SOURCES.find((source) => source.id === id);
@@ -1579,9 +2556,19 @@ function toSourceCatalog(sources = ALL_SOURCES) {
 		const defaultBaseUrl = {};
 		const credentialRefs = {};
 		const secretCredentialRefs = {};
+		const officialOrigins = {};
 		for (const mode of source.modes) {
 			const base = source.defaultBaseUrl(mode);
 			if (base !== void 0) defaultBaseUrl[mode] = base;
+			const origins = [
+				originOf$3(base),
+				...(source.officialOrigins?.[mode] ?? []).map(originOf$3),
+				...(source.fallbackRequests?.({
+					mode,
+					apiKey: ""
+				}) ?? []).map((request) => originOf$3(request.url))
+			].filter((value) => value !== void 0);
+			officialOrigins[mode] = [...new Set(origins)];
 			credentialRefs[mode] = [...source.credentialRefs(mode)];
 			const secretRefs = source.secretRefs?.(mode);
 			if (secretRefs !== void 0 && secretRefs.length > 0) secretCredentialRefs[mode] = [...secretRefs];
@@ -1592,9 +2579,14 @@ function toSourceCatalog(sources = ALL_SOURCES) {
 			modes: [...source.modes],
 			requiresBaseUrl: source.requiresBaseUrl === true,
 			defaultBaseUrl,
-			credentialRefs
+			credentialRefs,
+			officialOrigins
 		};
 		if (source.fixedBaseUrl === true) entry.fixedBaseUrl = true;
+		if (source.adminEditableBaseUrl === true) entry.adminEditableBaseUrl = true;
+		if (source.adminOfficialOrigins !== void 0) entry.adminOfficialOrigins = [...source.adminOfficialOrigins];
+		if (source.adminOriginMap !== void 0) entry.adminOriginMap = { ...source.adminOriginMap };
+		if (source.adminRequiresUserId === true) entry.adminRequiresUserId = true;
 		if (Object.keys(secretCredentialRefs).length > 0) entry.secretCredentialRefs = secretCredentialRefs;
 		if (source.id === "openai") entry.unavailable = {
 			reason: "openai-public-api",
@@ -1809,16 +2801,31 @@ function providerCredentialRefs(input) {
 		if (resolution.sourceId !== input.sourceId || resolution.mode === null) return [];
 		if (input.mode !== void 0 && resolution.mode !== input.mode) return [];
 		if (input.baseUrl !== void 0) {
-			const targetOrigin = originOf(input.baseUrl);
-			const declaredOrigin = originOf(baseUrl);
+			const targetOrigin = originOf$3(input.baseUrl);
+			const declaredOrigin = originOf$3(baseUrl) ?? targetOrigin;
 			if (targetOrigin === void 0 || declaredOrigin === void 0 || targetOrigin !== declaredOrigin) return [];
 		}
 		ref = profile.apiKeyEnv;
 	} else if (input.sourceId === "deepseek" && ["deepseek", "deepseek-official"].includes(input.provider)) {
-		if (input.baseUrl !== void 0 && originOf(input.baseUrl) !== "https://api.deepseek.com") return [];
+		if (input.baseUrl !== void 0 && originOf$3(input.baseUrl) !== "https://api.deepseek.com") return [];
 		ref = asRecord(input.deepseekSettings)?.apiKeyEnv;
 	}
 	return typeof ref === "string" && ref.trim() !== "" ? [ref.trim()] : [];
+}
+/**
+* The `apiKeyEnv` ref names each DSH provider declares (names only, never values).
+* Shared with the browser over RPC so both halves compute the same instance key.
+*/
+function providerKeyEnvs(piAiSettings) {
+	const providers = asRecord(asRecord(piAiSettings)?.providers);
+	const result = {};
+	if (providers === void 0) return result;
+	for (const [providerId, raw] of Object.entries(providers)) {
+		if (providerId === "__proto__" || providerId === "constructor" || providerId === "prototype") continue;
+		const ref = asRecord(raw)?.apiKeyEnv;
+		if (typeof ref === "string" && ref.trim() !== "") result[providerId] = ref.trim();
+	}
+	return result;
 }
 /**
 * The endpoint each configured DSH provider declares (`llm-pi-ai` profiles carry a
@@ -1863,12 +2870,13 @@ async function readUsage(input, deps) {
 		now: deps.now?.() ?? Date.now(),
 		...input.secret === void 0 ? {} : { secret: input.secret },
 		...input.baseUrl === void 0 ? {} : { baseUrl: input.baseUrl },
-		...input.pinnedBaseUrl === true ? { pinnedBaseUrl: true } : {}
+		...input.pinnedBaseUrl === true ? { pinnedBaseUrl: true } : {},
+		...input.userId === void 0 ? {} : { userId: input.userId }
 	};
-	if (input.source.id === "openai" && input.mode === "admin") {
+	if (input.source.id === "openai" && input.mode === "admin" || input.source.id === "newapi") {
 		const timeoutMs = deps.timeoutMs ?? 15e3;
 		const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : void 0;
-		const reading = await readOpenAICosts(requestInput, async (request) => {
+		const fetchPage = async (request) => {
 			ensureActive(deps.signal);
 			const remaining = deadline === void 0 ? 0 : deadline - Date.now();
 			if (deadline !== void 0 && remaining <= 0) throw new SourceError("network", "request timed out");
@@ -1879,7 +2887,8 @@ async function readUsage(input, deps) {
 			ensureActive(deps.signal);
 			if (deadline !== void 0 && Date.now() >= deadline) throw new SourceError("network", "request timed out");
 			return payload;
-		}, deps.signal);
+		};
+		const reading = input.source.id === "newapi" ? await readNewApiUsage(requestInput, fetchPage, deps.signal) : await readOpenAICosts(requestInput, fetchPage, deps.signal);
 		ensureActive(deps.signal);
 		if (deadline !== void 0 && Date.now() >= deadline) throw new SourceError("network", "request timed out");
 		return reading;
@@ -1891,7 +2900,10 @@ async function readUsage(input, deps) {
 		try {
 			const payload = await fetchPayload(request, deps);
 			ensureActive(deps.signal);
-			return await mergeSupplements(input.source.parse(payload, input.mode, requestInput), input.source, requestInput, deps);
+			return await mergeSupplements(input.source.parse(payload, input.mode, {
+				...requestInput,
+				requestUrl: request.url
+			}), input.source, requestInput, deps);
 		} catch (error) {
 			ensureActive(deps.signal);
 			const failure = toSourceError(error);
@@ -1914,7 +2926,10 @@ async function mergeSupplements(reading, source, requestInput, deps) {
 		try {
 			const payload = await fetchPayload(supplement.request, deps);
 			ensureActive(deps.signal);
-			const extra = supplement.parse(payload, requestInput.mode, requestInput);
+			const extra = supplement.parse(payload, requestInput.mode, {
+				...requestInput,
+				requestUrl: supplement.request.url
+			});
 			merged.balances.push(...extra.balances ?? []);
 			merged.windows.push(...extra.windows ?? []);
 			if (merged.currentMonthSpend === void 0 && extra.currentMonthSpend !== void 0) merged.currentMonthSpend = extra.currentMonthSpend;
@@ -1987,7 +3002,8 @@ function createTargetReader(deps) {
 		apiKey: credentials.apiKey,
 		...credentials.secret === void 0 ? {} : { secret: credentials.secret.value },
 		...credentials.baseUrl === void 0 ? {} : { baseUrl: credentials.baseUrl },
-		...credentials.baseUrlPinned === true ? { pinnedBaseUrl: true } : {}
+		...credentials.baseUrlPinned === true ? { pinnedBaseUrl: true } : {},
+		...target.userId === void 0 ? {} : { userId: target.userId }
 	}, signal === void 0 ? deps : {
 		...deps,
 		signal
@@ -2016,9 +3032,25 @@ function targetSignature(target, now) {
 		target.baseUrl,
 		target.baseUrlPinned === true,
 		target.apiKeyRef,
+		target.secretKeyRef,
 		target.preferredRefs,
-		target.mode === "admin" ? utcMonthStart(now) : void 0
+		target.userId,
+		target.sourceId === "openai" && target.mode === "admin" ? utcMonthStart(now) : void 0
 	]);
+}
+const USAGE_MODES = [
+	"api",
+	"account",
+	"coding-plan",
+	"admin"
+];
+/** Instance keys may carry a `:hash` suffix, so read source/mode from the fixed leading segments. */
+function keyIdentity(key) {
+	const [sourceId = "", rawMode] = key.split(":");
+	return {
+		sourceId,
+		mode: USAGE_MODES.find((candidate) => candidate === rawMode) ?? "api"
+	};
 }
 /**
 * Holds the last known reading of every configured source and decides when to
@@ -2103,17 +3135,20 @@ var BalanceLineStore = class {
 		if (this.stopped) return this.stoppedSnapshot(key);
 		const signal = this.owner.signal;
 		const target = this.currentTargets().find((candidate) => candidate.key === key);
-		if (target === void 0) return {
-			sourceId: key.split(":")[0] ?? "",
-			mode: key.endsWith(":account") ? "account" : key.endsWith(":coding-plan") ? "coding-plan" : key.endsWith(":admin") ? "admin" : "api",
-			balances: [],
-			windows: [],
-			fetchedAt: this.deps.clock.now(),
-			error: {
-				kind: "config",
-				detail: `unknown target ${key}`
-			}
-		};
+		if (target === void 0) {
+			const identity = keyIdentity(key);
+			return {
+				sourceId: identity.sourceId,
+				mode: identity.mode,
+				balances: [],
+				windows: [],
+				fetchedAt: this.deps.clock.now(),
+				error: {
+					kind: "config",
+					detail: `unknown target ${key}`
+				}
+			};
+		}
 		const signature = targetSignature(target, this.deps.clock.now());
 		const generationAtLookup = this.generations.get(key) ?? 0;
 		const source = this.deps.findSource(target.sourceId);
@@ -2140,7 +3175,8 @@ var BalanceLineStore = class {
 			credential?.apiKey,
 			credential?.identity,
 			credential?.secret?.ref,
-			credential?.secret?.value
+			credential?.secret?.value,
+			target.userId
 		])).digest("hex");
 		if ((this.generations.get(key) ?? 0) !== generationAtLookup && this.identities.get(key) !== identity) return this.refresh(key, options);
 		if (this.identities.get(key) !== identity) {
@@ -2179,6 +3215,7 @@ var BalanceLineStore = class {
 				mode: target.mode,
 				balances: reading.balances,
 				windows: reading.windows,
+				...reading.tokenUsage === void 0 ? {} : { tokenUsage: reading.tokenUsage },
 				...reading.currentMonthSpend === void 0 ? {} : { currentMonthSpend: reading.currentMonthSpend },
 				fetchedAt
 			};
@@ -2193,9 +3230,10 @@ var BalanceLineStore = class {
 		}
 	}
 	stoppedSnapshot(key) {
+		const identity = keyIdentity(key);
 		return {
-			sourceId: key.split(":")[0] ?? "",
-			mode: key.endsWith(":account") ? "account" : key.endsWith(":coding-plan") ? "coding-plan" : key.endsWith(":admin") ? "admin" : "api",
+			sourceId: identity.sourceId,
+			mode: identity.mode,
 			balances: [],
 			windows: [],
 			fetchedAt: this.deps.clock.now(),
@@ -2292,10 +3330,12 @@ var BalanceLineService = class {
 	async getState(force) {
 		const options = force === true ? { force: true } : { onlyIfMissing: true };
 		await Promise.allSettled(this.deps.targets().map((target) => this.deps.store.refresh(target.key, options)));
+		const keyEnvs = this.deps.keyEnvs?.();
 		return {
 			sources: this.deps.catalog(),
 			snapshots: this.deps.store.snapshots(),
 			...this.deps.endpointHints === void 0 ? {} : { endpointHints: this.deps.endpointHints() },
+			...keyEnvs === void 0 || Object.keys(keyEnvs).length === 0 ? {} : { keyEnvs },
 			checkedAt: this.deps.now()
 		};
 	}
@@ -2346,16 +3386,15 @@ function installBalanceLineSettings(ctx, reference, onConfig) {
 	});
 }
 // src/host/targets.ts
-function targetKey(sourceId, mode) {
-	return `${sourceId}:${mode}`;
-}
 /**
 * The set of readings the plugin should keep fresh, in display order.
 *
-* Balance and quota are account-level, so several providers sharing one source
-* and mode collapse into a single target — the status line never shows the same
-* account twice. Providers that are hidden, map to no known source, or ask for a
-* mode the source cannot serve are skipped silently.
+* Balance and quota are account-level, so providers resolving to the same account
+* instance key collapse into a single target — the status line never shows the
+* same account twice. Providers on different origins or explicit credential refs
+* get distinct instance keys and never share a cached reading. Providers that are
+* hidden, map to no known source, or ask for a mode the source cannot serve are
+* skipped silently.
 */
 function resolveTargets(rawConfig, options = {}) {
 	const config = normalizeConfig(rawConfig);
@@ -2363,21 +3402,22 @@ function resolveTargets(rawConfig, options = {}) {
 	const catalog = toSourceCatalog(sources);
 	const targets = [];
 	const seen = /* @__PURE__ */ new Set();
-	const push = (sourceId, mode, endpoint) => {
+	const push = (resolution) => {
+		const { sourceId, mode, key } = resolution;
 		const source = sources.find((candidate) => candidate.id === sourceId);
 		if (source === void 0 || !source.modes.includes(mode)) return;
-		const key = targetKey(sourceId, mode);
 		if (seen.has(key)) return;
 		seen.add(key);
 		targets.push({
 			key,
 			sourceId,
-			provider: endpoint?.provider,
+			provider: resolution.provider,
 			mode,
-			...source.fixedBaseUrl === true || endpoint?.baseUrl === void 0 ? {} : { baseUrl: endpoint.baseUrl },
-			...source.fixedBaseUrl !== true && endpoint?.pinned === true ? { baseUrlPinned: true } : {},
-			...endpoint?.apiKeyRef === void 0 ? {} : { apiKeyRef: endpoint.apiKeyRef },
-			...endpoint?.secretKeyRef === void 0 ? {} : { secretKeyRef: endpoint.secretKeyRef }
+			...source.fixedBaseUrl === true || resolution.baseUrl === void 0 ? {} : { baseUrl: resolution.baseUrl },
+			...source.fixedBaseUrl !== true && resolution.baseUrlPinned === true ? { baseUrlPinned: true } : {},
+			...resolution.apiKeyRef === void 0 ? {} : { apiKeyRef: resolution.apiKeyRef },
+			...resolution.secretKeyRef === void 0 ? {} : { secretKeyRef: resolution.secretKeyRef },
+			...resolution.userId === void 0 ? {} : { userId: resolution.userId }
 		});
 	};
 	/**
@@ -2399,14 +3439,14 @@ function resolveTargets(rawConfig, options = {}) {
 			provider,
 			config,
 			catalog,
-			...options.endpointHints?.[provider] === void 0 ? {} : { endpointHint: options.endpointHints[provider] }
+			...options.endpointHints?.[provider] === void 0 ? {} : { endpointHint: options.endpointHints[provider] },
+			...options.keyEnvs?.[provider] === void 0 ? {} : { ownerKeyEnv: options.keyEnvs[provider] }
 		});
-		if (resolution.sourceId !== null && resolution.mode !== null) push(resolution.sourceId, resolution.mode, {
-			provider,
-			...resolution.baseUrl === void 0 ? {} : { baseUrl: resolution.baseUrl },
-			...resolution.baseUrlPinned === true ? { pinned: true } : {},
-			...resolution.apiKeyRef === void 0 ? {} : { apiKeyRef: resolution.apiKeyRef },
-			...resolution.secretKeyRef === void 0 ? {} : { secretKeyRef: resolution.secretKeyRef }
+		if (resolution.sourceId !== null && resolution.mode !== null && resolution.key !== void 0) push({
+			...resolution,
+			sourceId: resolution.sourceId,
+			mode: resolution.mode,
+			key: resolution.key
 		});
 	}
 	return targets;
@@ -2548,22 +3588,25 @@ function createBalanceLine(ctx, deps = {}) {
 		} catch {
 			ids = void 0;
 		}
+		const piAiSettings = readNamespace(ctx, "llm-pi-ai");
 		return {
 			ids,
-			hints: providerEndpointHints(readNamespace(ctx, "llm-pi-ai"))
+			hints: providerEndpointHints(piAiSettings),
+			keyEnvs: providerKeyEnvs(piAiSettings)
 		};
 	};
 	const targets = () => {
-		const { ids, hints } = providerFacts();
+		const { ids, hints, keyEnvs } = providerFacts();
 		return resolveTargets(config, {
 			providers: ids,
-			endpointHints: hints
+			endpointHints: hints,
+			keyEnvs
 		}).map((target) => ({
 			...target,
 			preferredRefs: providerCredentialRefs({
 				sourceId: target.sourceId,
 				provider: target.provider,
-				baseUrl: target.baseUrl,
+				baseUrl: target.baseUrl ?? findSource(target.sourceId)?.defaultBaseUrl(target.mode),
 				mode: target.mode,
 				config,
 				deepseekSettings: readNamespace(ctx, "llm-deepseek") ?? readNamespace(ctx, "llm-deepseek-api-key"),
@@ -2578,17 +3621,14 @@ function createBalanceLine(ctx, deps = {}) {
 			preferredRefs: [],
 			allowDefaultRefs: false
 		};
-		const source = findSource(target.sourceId);
-		const origin = originOf(target.baseUrl);
-		const defaultOrigins = source === void 0 ? [] : [originOf(source.defaultBaseUrl(target.mode)), ...(source.fallbackRequests?.({
-			mode: target.mode,
-			apiKey: ""
-		}) ?? []).map((request) => originOf(request.url))];
+		const sourceEntry = catalog.find((candidate) => candidate.id === target.sourceId);
+		const endpointOrigin = originOf$3(target.baseUrl);
+		const defaultOrigins = officialOriginsFor(sourceEntry, target.mode);
 		return {
 			...overrideRef === void 0 ? {} : { overrideRef },
 			...target.secretKeyRef === void 0 ? {} : { secretKeyRef: target.secretKeyRef },
 			preferredRefs: target.preferredRefs ?? [],
-			allowDefaultRefs: (target.preferredRefs?.length ?? 0) === 0 && (target.baseUrl === void 0 || origin !== void 0 && defaultOrigins.includes(origin))
+			allowDefaultRefs: (target.preferredRefs?.length ?? 0) === 0 && (target.baseUrl === void 0 || endpointOrigin !== void 0 && defaultOrigins.includes(endpointOrigin))
 		};
 	};
 	const account = () => ctx.get("deepseekAccount");
@@ -2628,15 +3668,18 @@ function createBalanceLine(ctx, deps = {}) {
 		read: (target, credential, source, signal) => target.sourceId === "deepseek" && target.mode === "account" ? readAccountBalance(account(), credential, () => store.clear(target.key)) : httpReader(target, credential, source, signal)
 	});
 	reconfigure = () => store.reconfigure();
-	ctx.on("deepseek-account/signed-out", () => store.clear("deepseek:account"));
+	ctx.on("deepseek-account/signed-out", () => {
+		for (const target of targets()) if (target.sourceId === "deepseek" && target.mode === "account") store.clear(target.key);
+	});
 	const service = new BalanceLineService({
 		store,
 		targets,
 		catalog: () => catalog,
 		endpointHints: () => Object.fromEntries(Object.entries(providerFacts().hints).flatMap(([provider, endpoint]) => {
-			const origin = originOf(endpoint);
+			const origin = originOf$3(endpoint);
 			return origin === void 0 ? [] : [[provider, origin]];
 		})),
+		keyEnvs: () => providerFacts().keyEnvs,
 		describe: async (target) => {
 			if (target.sourceId === "deepseek" && target.mode === "account") return describeAccount(account());
 			const source = findSource(target.sourceId);

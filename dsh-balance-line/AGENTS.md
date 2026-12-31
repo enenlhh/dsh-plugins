@@ -1,6 +1,6 @@
 # dsh-balance-line
 
-本目录位于 monorepo `enenlhh/dsh-plugins` 内，目录名是 `dsh-balance-line/`，**npm 包名是 `dsh-balance-line`**（独立维护；早期版本基于 `takboo/dsh-usage-state` 0.4.17 MIT，LICENSE 保留 takboo 版权）。Host 查询账户读数，Client 在输入框上方状态行与插件行配置页展示。只处理当前余额/套餐窗口/显式 OpenAI 组织月消费，不做回合成本归因、账本或历史统计。领域词汇见 [CONTEXT.md](CONTEXT.md)。
+本目录位于 monorepo `enenlhh/dsh-plugins` 内，目录名是 `dsh-balance-line/`，**npm 包名是 `dsh-balance-line`**（独立维护；早期版本基于 `takboo/dsh-usage-state` 0.4.17 MIT，LICENSE 保留 takboo 版权）。Host 查询账户读数，Client 在输入框上方状态行与插件行配置页展示。只处理当前余额/API Key 额度/套餐窗口或显式管理密钥读数（OpenAI 组织月消费、MiniMax 按量余额、New API 账户钱包），不做回合成本归因、账本或历史统计。领域词汇见 [CONTEXT.md](CONTEXT.md)。
 
 ## 标识不变量（改包名时切勿混淆）
 
@@ -9,7 +9,7 @@
 
 ## 实现边界
 
-- 配置单元是 provider；当前每个 source+mode 仅保留首个有效 provider 的目标，不代表独立多账户支持。端点与自动发现的凭据必须属于同一 owner；不能把另一个 provider 的密钥或默认密钥发到自定义 origin（非官方默认 origin/镜像 origin 只用显式 `apiKeyRef` 或 owner 声明且 origin 匹配的 `preferredRefs`）。
+- 配置单元是 provider；目标与快照按「账户实例」归属（`instanceTargetKey`：默认官方基地址且凭据来源为默认 ref 时用 `source:mode`，自定义基地址（含子路径）、显式 ref 或非默认 `apiKeyEnv` 时带确定性哈希后缀；`apiKeyEnv` 名经 RPC `keyEnvs` 同步），同实例合并、不同实例各自隔离查询和缓存；状态行仍只显示当前 provider 的实例。`admin` 为通用管理密钥模式：只读显式 `adminKeyRef`、auto 不选、不继承推理 Key，声明了 `adminOfficialOrigins` 的源强制限定官方白名单。端点与自动发现的凭据必须属于同一 owner；不能把另一个 provider 的密钥或默认密钥发到自定义 origin（非官方默认 origin/镜像 origin 只用显式 `apiKeyRef` 或 owner 声明且 origin 匹配的 `preferredRefs`）。
 - 密钥、AK/SK、登录 grant 和私有身份摘要只留在 Host，不得进入 RPC、Client、日志或错误详情。账号模式不回退到 API Key；签名源不用 `VOLCES_API_KEY` 等推理 Key 充当 AK。
 - 错误出口不拼接 V8 `SyntaxError.message`（含响应体片段）或火山 `Message` 原文；HTTP 强制 `redirect: 'error'`，响应体限 1 MiB。平台凭据服务正常应答（含“未配置”）时不回退；只在服务缺失/抛错时回退读 `process.env`，绝不自行解析 `.credentials.yaml`。
 - 配置/凭据/登录身份变化和 stop 后，旧异步结果不得恢复缓存；HTTP 必须受生命周期取消约束，取消后不得启动镜像/备用请求。失败只保留同身份成功读数。固定端点源（`fixedBaseUrl`）的 `baseUrl` 不进入 target 或身份哈希。

@@ -1,10 +1,10 @@
 import { describeAccount, readAccountBalance, resolveAccountCredential, type DeepSeekAccountLike } from './host/deepseek-account.ts'
 import { DEFAULT_CONFIG, type BalanceLineConfig } from './shared/config.ts'
-import { originOf } from './shared/providers.ts'
+import { officialOriginsFor, originOf } from './shared/providers.ts'
 import { toSourceCatalog } from './host/catalog.ts'
 import { withCredentialFallback, type FallbackDeps } from './host/credential-fallback.ts'
 import { describeCredentials, resolveApiKey, resolveSecret, type CredentialLookup } from './host/credentials.ts'
-import { providerCredentialRefs, providerEndpointHints } from './host/provider-refs.ts'
+import { providerCredentialRefs, providerEndpointHints, providerKeyEnvs } from './host/provider-refs.ts'
 import { createTargetReader, type FetchLike } from './host/read.ts'
 import { BalanceLineStore } from './host/refresh.ts'
 import { BalanceLineService, BALANCE_LINE_RPC_NAMESPACE, BALANCE_LINE_SERVICE } from './host/service.ts'
@@ -218,7 +218,7 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
    * ask the host's LLM runtime. This is what makes zero configuration work: a
    * provider nobody configured still resolves to its suggested source.
    */
-  const providerFacts = (): { ids: string[] | undefined; hints: Record<string, string> } => {
+  const providerFacts = (): { ids: string[] | undefined; hints: Record<string, string>; keyEnvs: Record<string, string> } => {
     let ids: string[] | undefined
     try {
       const llm = ctx.get('llm') as LlmRuntimeLike | undefined
@@ -232,17 +232,20 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
       ids = undefined
       // The LLM runtime may not be ready on the first ticks; the next one retries.
     }
-    return { ids, hints: providerEndpointHints(readNamespace(ctx, 'llm-pi-ai')) }
+    const piAiSettings = readNamespace(ctx, 'llm-pi-ai')
+    return { ids, hints: providerEndpointHints(piAiSettings), keyEnvs: providerKeyEnvs(piAiSettings) }
   }
 
   const targets = (): UsageTarget[] => {
-    const { ids, hints } = providerFacts()
-    return resolveTargets(config, { providers: ids, endpointHints: hints }).map(target => ({
+    const { ids, hints, keyEnvs } = providerFacts()
+    return resolveTargets(config, { providers: ids, endpointHints: hints, keyEnvs }).map(target => ({
       ...target,
       preferredRefs: providerCredentialRefs({
         sourceId: target.sourceId,
         provider: target.provider,
-        baseUrl: target.baseUrl,
+        // Compare the provider's declared origin against the ACTUAL request origin
+        // (for fixedBaseUrl sources `target.baseUrl` is omitted, so pass the source default).
+        baseUrl: target.baseUrl ?? findSource(target.sourceId)?.defaultBaseUrl(target.mode),
         mode: target.mode,
         config,
         deepseekSettings: readNamespace(ctx, 'llm-deepseek') ?? readNamespace(ctx, 'llm-deepseek-api-key'),
@@ -257,20 +260,17 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
       preferredRefs: [],
       allowDefaultRefs: false,
     }
-    const source = findSource(target.sourceId)
-    const origin = originOf(target.baseUrl)
+    const sourceEntry = catalog.find(candidate => candidate.id === target.sourceId)
+    const endpointOrigin = originOf(target.baseUrl)
     // Default ref names identify a vendor, not a custom endpoint's account.
     // Only built-in origins (including declared regional mirrors) may use them.
-    const defaultOrigins = source === undefined ? [] : [
-      originOf(source.defaultBaseUrl(target.mode)),
-      ...(source.fallbackRequests?.({ mode: target.mode, apiKey: '' }) ?? []).map(request => originOf(request.url)),
-    ]
+    const defaultOrigins = officialOriginsFor(sourceEntry, target.mode)
     return {
       ...(overrideRef === undefined ? {} : { overrideRef }),
       ...(target.secretKeyRef === undefined ? {} : { secretKeyRef: target.secretKeyRef }),
       preferredRefs: target.preferredRefs ?? [],
       allowDefaultRefs: (target.preferredRefs?.length ?? 0) === 0 &&
-        (target.baseUrl === undefined || (origin !== undefined && defaultOrigins.includes(origin))),
+        (target.baseUrl === undefined || (endpointOrigin !== undefined && defaultOrigins.includes(endpointOrigin))),
     }
   }
 
@@ -312,7 +312,11 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
   })
 
   reconfigure = () => store.reconfigure()
-  ctx.on('deepseek-account/signed-out', () => store.clear('deepseek:account'))
+  ctx.on('deepseek-account/signed-out', () => {
+    for (const target of targets()) {
+      if (target.sourceId === 'deepseek' && target.mode === 'account') store.clear(target.key)
+    }
+  })
 
   const service = new BalanceLineService({
     store,
@@ -324,6 +328,7 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
         return origin === undefined ? [] : [[provider, origin]]
       }),
     ),
+    keyEnvs: () => providerFacts().keyEnvs,
     describe: async target => {
       if (target.sourceId === 'deepseek' && target.mode === 'account') return describeAccount(account())
       const source = findSource(target.sourceId)

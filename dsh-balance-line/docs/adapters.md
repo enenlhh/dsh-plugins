@@ -1,10 +1,14 @@
 # 数据源适配器
 
-当前支持 DeepSeek（API Key 与 Harness 账号登录）、z.ai、Kimi/Moonshot、OpenCode Zen Go、Sub2API、火山引擎（Volcengine）、OpenRouter 以及 OpenAI（普通 API Key 仅说明余额查询限制，显式 `admin` 模式查询组织本月已报告消费，不是余额）。用户排查见 [排查指南](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/troubleshooting.md)，代码入口见 [架构](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/architecture.md)，未验证项见 [待办](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)。本文随包分发（相对链接只指向同包文件，其余指向仓库 URL）。
+当前注册 13 个数据源：DeepSeek（API Key 与 Harness 账号登录）、z.ai（Coding Plan 与 API Key 余额）、Kimi/Moonshot、OpenCode Zen Go、Sub2API、New API（API Key 额度与访问令牌账户钱包）、OpenAI（普通 API Key 仅说明余额查询限制，显式 `admin` 模式查询组织本月已报告消费，不是余额）、火山引擎（Volcengine）、OpenRouter、SiliconFlow、MiniMax（套餐与 Admin 按量余额）、StepFun（按量与 Step Plan）以及 Xiaomi MiMo（按量与 Token Plan）。用户排查见 [排查指南](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/troubleshooting.md)，代码入口见 [架构](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/architecture.md)，未验证项见 [待办](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)。本文随包分发（相对链接只指向同包文件，其余指向仓库 URL）。
 
 ## HTTP 来源契约
 
-[UsageSource](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/sources/types.ts) 定义 `id`、`modes`、`credentialRefs`、可选 `secretRefs`、`defaultBaseUrl`、`request`、可选 `fallbackRequests`、可选 `fixedBaseUrl` 及 `parse`。`request` 纯构造 `url`/`headers`，`parse` 纯解析；网络请求由 [read.ts](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/read.ts) 统一执行，单请求默认 15 秒超时。
+[UsageSource](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/sources/types.ts) 定义 `id`、`modes`、`credentialRefs`、可选 `secretRefs`、`defaultBaseUrl`、可选 `officialOrigins`（额外官方区域 origin，与 `defaultBaseUrl`/`fallbackRequests` 的 origin 取并集进入目录 `officialOrigins`）、`request`、可选 `fallbackRequests`、可选 `fixedBaseUrl`、可选 admin 元数据（`adminEditableBaseUrl` / `adminOfficialOrigins` / `adminRequiresUserId`）及 `parse`。`request` 纯构造 `url`/`headers`，`parse` 纯解析；网络请求由 [read.ts](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/read.ts) 统一执行，单请求默认 15 秒超时。
+
+`RequestInput` 字段除 `mode` / `apiKey` / `secret` / `baseUrl` / `pinnedBaseUrl` / `now` 外，还包括可选 `userId`（非密钥的数字账户用户 ID，配 `admin` 凭据使用）与可选 `requestUrl`（Host 在尝试镜像候选时传入的实际请求 URL；区域镜像币种不同的来源据此判定实际响应站点币种，而非只看初始 `baseUrl`）。
+
+多请求流程（OpenAI Costs 分页、New API 多步读取）通过 `readUsage` 内的共享截止时间 `fetchPage` 通道执行，复用同一套 `redirect: 'error'`、1 MiB 上限、超时与取消检查；最终仍调用纯解析器合并结果。任一步失败或取消都不会把中间字段拼成伪读数。
 
 网络与解析统一规则：
 
@@ -17,6 +21,8 @@
 
 ## 字段语义
 
+New API 两行中的 `{base}` 为实例基础地址（保留子路径前缀如 `/newapi`，去末尾斜杠与末尾 `/v1`，拒绝官方 `api.openai.com`）；其余 `{origin}` 为 scheme+host 或 origin 基地址。
+
 | 来源/模式 | 请求与鉴权 | 归一化语义 |
 |---|---|---|
 | DeepSeek 账号 | `deepseekAccount.getBalance(client)`；不构造 HTTP、不读取 API Key | `value` 为充值钱包，`bonusWallets` 为赠送钱包；同币种求和，保留 `toppedUp`/`granted`，优先有余额/CNY |
@@ -24,11 +30,20 @@
 | OpenRouter | GET `https://openrouter.ai/api/v1/credits`（主请求）与 `https://openrouter.ai/api/v1/key`（补充请求），Bearer；宿主只传路由端点的 origin（`https://openrouter.ai`），路径自带 `/api/v1`；显式端点覆盖仍带 `/api` 或 `/api/v1` 时先折回 origin 再拼接，路径前缀镜像保留前缀 | 主请求：账户级 credits 剩余 `total_credits − total_usage`，1 credit = 1 USD，单条 `USD` 余额，无赠送拆分；负余额如实保留（账户为负时 OpenRouter 对请求回 402）；兼容旧拼写 `limit_remaining` 或 `limit − usage`，三者皆缺报 `parse`。补充请求只取 `data.free_model_daily_requests.used/limit`，归一为 `free-day` 窗口（原始 `used`/`limit` 计数 + `usedPercent`，`resetsAt` 为下一个 UTC 0 点）；该响应的其余字段（`creator_user_id`、`workspace_id` 等身份字段）在 Host 侧丢弃，不进入读数或 RPC；补充请求失败或无法解析时仅省略该窗口，主余额读数照常保留 |
 | 火山引擎（Volcengine） | 固定 GET `https://billing.volcengineapi.com/?Action=QueryBalanceAcct&Version=2022-01-01`，火山 V4 HMAC-SHA256 签名（AK 在 `Authorization` `Credential` 中，SK 只参与 HMAC 派生不进 URL）；`fixedBaseUrl: true` | 只返回账户余额：`AvailableBalance` 优先、缺失回退 `CashBalance`；`CashBalance` 与总额不同时给 `toppedUp`；`Currency` 默认 `CNY`；`windows` 为空 |
 | z.ai Coding Plan | `/api/monitor/usage/quota/limit`，Key | 国内/国际端点与错误信封（`msg` 截断至 ≤200 字符）；保留 5h/7d 已用百分比，跳过无效窗口 |
+| z.ai API 余额（`api`） | GET `{origin}/api/biz/account/query-customer-account-report`，Bearer Key；未固定端点支持国内/国际镜像 | `availableBalance` 优先，缺失回退 `balance`；`success: false` 走 `errorEnvelope`（code 1000 归 `auth`）；币种按实际响应 origin（`bigmodel.cn` → CNY，`api.z.ai` → USD）或响应 `data.currency`；自动模式仍默认 `coding-plan` |
 | Kimi Code | GET `https://api.kimi.com/coding/v1/usages`，Bearer；区域镜像 | `usages` 比例池或旧 `usage/limits` 计数；支持 5h/7d/月总/编程月；仅显示实际返回窗口 |
 | Moonshot | GET `{base}/v1/users/me/balance`，Bearer | `available_balance` 单位为人民币元，不按数值大小推测分/元 |
 | OpenCode Zen Go | GET `{base}/zen/go/usage`，Bearer 及浏览器 UA | `rolling`/`weekly`/`monthly` 归一为 5h/7d/30d；`percent` 已是 0–100 |
 | OpenAI Admin | 固定 GET `https://api.openai.com/v1/organization/costs`，独立手动 Admin Bearer，`redirect: 'error'` | 整个组织当前 UTC 月已报告 USD 消费，分页完整成功后才发布；`null` 区别于明确零，非余额 |
 | Sub2API | GET `{base}/v1/usage`，Bearer；需实例地址 | Key 配额/余额与实例实际返回的订阅窗口；不把无限值当可用金额 |
+| New API Key 额度（`api`） | 推理 Key Bearer GET `{base}/dashboard/billing/subscription` 与 `/dashboard/billing/usage`；根路径 404 时整对重试 `/v1/dashboard/billing/...`（401/其他错误不换前缀）；`redirect: 'error'` | 剩余 = `hard_limit_usd − total_usage / 100`（USD，负值如实保留）；`hard_limit_usd >= 1e8` 视为 Key 无上限，返回 `tokenUsage` 已用金额而不伪造余额；两个请求缺一不可，不单独把限额当余额 |
+| New API 账户钱包（`admin`） | 先公开 GET `{base}/api/status`（失败降级默认单位），再 GET `{base}/api/user/self`（`New-Api-User: userId` + 裸 accessToken，401/403 时以 `Bearer ` 重试一次）；均需纯数字 `userId`（`/^\d{1,20}$/`）与站点 `baseUrl`；官方 `api.openai.com` 硬拒绝 | `amount = quota / quota_per_unit × usdRate`；`quota_display_type === 'CNY'` 时 `currency = CNY`、`usdRate = usd_exchange_rate`（缺省 1），否则 `USD`、`usdRate = 1`；缺 `quota` 或 `userId` 非纯数字不发请求或报 `parse` |
+| SiliconFlow（`siliconflow`） | GET `{origin}/v1/user/info`，Bearer Key；`.cn` ↔ `.com` 未固定端点镜像 | `totalBalance` 优先、回退 `balance`（缺失报 `parse`，不伪造 0）；币种按响应 `currency` 或实际请求 origin（`.cn` → CNY，`.com` → USD） |
+| MiniMax 套餐（`minimax: coding-plan`） | GET `{base}/v1/api/openplatform/coding_plan/remains`，Bearer（国内 `api.minimaxi.com`，国际 `api.minimax.io`；未固定时镜像） | `sk-api-` 按量 Key 发请求前抛 `config` 拒绝；取 `model_remains` 中 `model_name === 'general'`；5h 为 `100 − current_interval_remaining_percent`，周桶仅 `current_weekly_status` ∈ {1, 2} 时取 `100 − current_weekly_remaining_percent`；`base_resp.status_code ≠ 0` 只带数字码报 `http`，不回显 `status_msg` |
+| MiniMax 按量余额（`minimax: admin`） | GET `{officialOrigin}/v1/admin/balance`，Bearer Admin Key，`redirect: 'error'` | `available_amount`（可为负）与 `currency`（缺省按官方 host 定 CNY/USD）；origin 强制限定 `adminOfficialOrigins`（`api.minimax.cn` / `api.minimax.io`）白名单 |
+| StepFun 按量（`stepfun: api`） | GET `{origin}/v1/accounts`，Bearer；`.com` ↔ `.ai` 镜像 | `balance` 主金额，`total_cash_balance` / `total_voucher_balance` 映射充值/赠送拆分；币种取响应 `currency` 或按响应 origin（`.com` → CNY，`.ai` → USD，海外币种见待办） |
+| StepFun Step Plan（`stepfun: coding-plan`） | GET `{origin}/step_plan/v1/usage`，Bearer（按 origin 拼接，忽略路径前缀重复） | `schema_version` 仅支持 1；`family === 'coding'` 取 `quota.windows` 中 `limited === true` 的 `five_hour`/`weekly`（0..100 `used_percent` → `5h`/`7d`）；`family === 'token'` 聚合 `credit_buckets`（subscription 优先于 topup）为 `credits` 窗口；`none` 或空窗口报 `parse` |
+| Xiaomi MiMo（`mimo`） | `fixedBaseUrl: true`：按量固定 `https://api.xiaomimimo.com/v1/platform/balance`，Token Plan 固定 `https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan`，均 Bearer | 按量按 `total_available − (frozen_balance ?? 0)` 解析 `balance_infos` 并优先非零 CNY（不填拆分以免含授信字段失真）；Token Plan 取 `quota.total_credits`（>0）与 `used_credits`（或 `total − remaining_credits`）算 `credits` 窗口百分比，`period.end_at` 无时区串按 UTC 解析；`auto` 对 `token-plan` 官方 origin 选套餐，其余 `api` |
 
 厂商语义优先依 [DeepSeek 官方余额接口](https://api-docs.deepseek.com/api/get-user-balance) 与 [Moonshot 官方余额定义](https://platform.kimi.com/docs/api/balance.md)。Kimi 契约与兼容样本见 [实现](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/src/host/sources/kimi.ts) 和 [源测试](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/tests/sources/kimi.test.ts)；火山签名已知向量与解析测试见 [volcengine.test.ts](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/tests/sources/volcengine.test.ts)。
 
@@ -41,9 +56,12 @@
 
 ## 来源自动识别与自定义网关
 
-`suggestSourceId` 顺序：官方精确 OpenAI 端点（`api.openai.com`）→ 精确火山路由 id（`volces`/`volcengine`）→ 已知 provider id 提示（`sub2api`、`openrouter`、`zai`、`kimi`、`opencode`、`deepseek`；网关提示排在模型厂商之前，`openrouter-deepseek` 之类中转路由归网关）→ 已知官方域名 `HOST_HINTS`（含 Sub2API 已知域名 `sub2api.org`/`pincc.ai`、OpenRouter `openrouter.ai` 与火山 `*.volces.com`/`volcengineapi.com`）→ **`undefined`**。
+`suggestSourceId` 顺序：官方精确 OpenAI 端点（`api.openai.com`）→ 精确路由 id 集合（火山 `volces`/`volcengine`、小米 MiMo 精确 id，以及 SiliconFlow / MiniMax / StepFun 各自的精确官方路由 id 集合，大小写不敏感）→ **已知精确官方域名 `HOST_HINTS`**（含 Sub2API 已知域名、OpenRouter、DeepSeek、z.ai、Kimi/Moonshot、OpenCode、火山、SiliconFlow、MiniMax、StepFun 与小米 `xiaomimimo.com`；优先于非精确子串提示，避免 `glm-4`/`minimax-m2` 路由配在 `openrouter.ai` 时被误抢）→ 非精确 `PROVIDER_HINTS` 子串提示（网关 `sub2api`、`newapi`（匹配 `/new[-_]?api/`，含 `new-api`/`new_api`）、`openrouter` 在前，老源 `zai`、`kimi`、`opencode`、`deepseek` 在后；`sub2api` 等中转名中的模型厂商子串不改变网关归属）→ 仅在未提供 `baseUrl` 时的 `openai`/`openai-official` → **`undefined`**。
 
 - 未知自定义 OpenAI 兼容网关返回 `undefined`，不再默认猜成 Sub2API；需要 Sub2API 时在设置页手动选 `Sub2API` 来源（或通过 `sub2api` 路由 id / 已知 Sub2API 域名命中）。
+- New API 同理：没有统一域名可匹配，**不会**自动套到未知自定义网关；需要手动选择 `New API` 来源，或路由 id 明确含 `newapi`/`new-api` 时才自动建议。小米 MiMo 因 `fixedBaseUrl` 固定打官方域名，自动识别只认精确路由 id（`mimo`/`xiaomi-mimo`/`xiaomimimo`/`mimo-token-plan`/`xiaomi-mimo-token-plan`）或官方 `*.xiaomimimo.com` 域名（模糊 `mimo-relay` 不自动绑定），手动选择时固定查官方；`token-plan` 官方 origin 选择 `coding-plan`，其余默认 `api`；`zai` 因套餐与按量共用域名，`auto` 保持 `coding-plan`。
+
+**镜像与凭据归属统一边界**：所有声明了区域镜像的非固定源（`zai`、`siliconflow`、`minimax` 套餐、`stepfun`）只在 `baseUrl` 缺失或属于其官方区域 origin 时允许回退另一官方区域镜像；当 `baseUrl` 是非官方自定义 origin（如第三方中转）时，`fallbackRequests` 一律返回空，**绝不把凭据回退发往官方域名**。此外 Host 组装 `preferredRefs` 时按实际请求 origin（`fixedBaseUrl` 源取其默认官方 origin）与 provider 声明 origin 比对（provider 未声明 `baseURL` 时声明 origin 回退为目标 origin，保留其 `apiKeyEnv`），第三方 origin 声明的 `apiKeyEnv` 不会被借去请求固定官方主机，已声明但缺值的 `apiKeyEnv` 也不会退回默认密钥。
 - 火山源不因路由 id 含 `doubao` 自动命中（避免 `doubao-relay` 中转路由显示本机火山官方余额）；官方 `ark.cn-beijing.volces.com` 端点可通过域名提示命中 `volcengine`。手动选择 `volcengine` 来源时，无论模型端点如何都固定查询官方账单地址。
 
 ## OpenAI Admin 本月消费

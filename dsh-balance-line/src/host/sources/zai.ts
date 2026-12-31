@@ -11,6 +11,7 @@ import { SourceError, type RequestInput, type UsageRequest, type UsageSource } f
 const CN_BASE_URL = 'https://open.bigmodel.cn'
 const GLOBAL_BASE_URL = 'https://api.z.ai'
 const QUOTA_PATH = '/api/monitor/usage/quota/limit'
+const BALANCE_PATH = '/api/biz/account/query-customer-account-report'
 
 /** Display order for the windows we know; anything else keeps its insertion order after these. */
 const WINDOW_RANK: Record<string, number> = { '5h': 0, '1d': 1, '7d': 2 }
@@ -180,14 +181,68 @@ function quotaRequest(base: string, apiKey: string): UsageRequest {
   }
 }
 
+function balanceOrigin(baseUrl: string | undefined): string {
+  if (baseUrl !== undefined) {
+    try {
+      const url = new URL(baseUrl)
+      if (url.protocol === 'https:' || url.protocol === 'http:') return url.origin
+    } catch {
+      // Fall back to the domestic default below.
+    }
+  }
+  return CN_BASE_URL
+}
+
+/** Mirrors are only tried on official regional hosts or when no base URL is set (never on custom relays). */
+function allowsOfficialMirror(baseUrl: string | undefined): boolean {
+  if (baseUrl === undefined || baseUrl.trim() === '') return true
+  try {
+    const origin = new URL(baseUrl).origin
+    return origin === CN_BASE_URL || origin === GLOBAL_BASE_URL
+  } catch {
+    return false
+  }
+}
+
+function balanceRequest(base: string, apiKey: string): UsageRequest {
+  return {
+    url: `${base}${BALANCE_PATH}`,
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      accept: 'application/json',
+    },
+  }
+}
+
+function parseBalance(payload: unknown, input?: RequestInput): UsageReading {
+  const root = asRecord(payload)
+  if (root === undefined) throw new SourceError('parse', 'z.ai balance response is not a JSON object')
+  const failure = errorEnvelope(root)
+  if (failure !== undefined) throw new SourceError(failure.kind, failure.message)
+
+  const data = asRecord(root.data) ?? root
+  const amount = toFiniteNumber(data.availableBalance) ?? toFiniteNumber(data.balance)
+  if (amount === undefined) throw new SourceError('parse', 'z.ai balance response carries no usable balance')
+
+  // Currency follows the origin that actually answered (mirrors included);
+  // a payload-reported currency code wins when present.
+  const origin = (input?.requestUrl ?? input?.baseUrl) !== undefined ? balanceOrigin(input?.requestUrl ?? input?.baseUrl) : CN_BASE_URL
+  const host = new URL(origin).hostname
+  const currency = typeof data.currency === 'string' && data.currency.trim() !== ''
+    ? data.currency.trim().toUpperCase()
+    : host.endsWith('bigmodel.cn') ? 'CNY' : 'USD'
+  return { balances: [{ amount, currency }], windows: [] }
+}
+
 export const zai: UsageSource = {
   id: 'zai',
   displayName: 'z.ai / GLM',
-  modes: ['coding-plan'],
+  modes: ['coding-plan', 'api'],
   credentialRefs: () => ['ZAI_API_KEY', 'GLM_API_KEY', 'ZHIPU_API_KEY'],
   defaultBaseUrl: () => CN_BASE_URL,
 
   request(input: RequestInput): UsageRequest {
+    if (input.mode === 'api') return balanceRequest(balanceOrigin(input.baseUrl), input.apiKey)
     return quotaRequest(normalizeBaseUrl(input.baseUrl) ?? CN_BASE_URL, input.apiKey)
   },
 
@@ -197,13 +252,19 @@ export const zai: UsageSource = {
    * there to survive.
    */
   fallbackRequests(input: RequestInput): readonly UsageRequest[] {
-    if (input.pinnedBaseUrl === true) return []
+    if (input.pinnedBaseUrl === true || !allowsOfficialMirror(input.baseUrl)) return []
+    if (input.mode === 'api') {
+      const primary = balanceOrigin(input.baseUrl)
+      const mirror = primary === GLOBAL_BASE_URL ? CN_BASE_URL : GLOBAL_BASE_URL
+      return [balanceRequest(mirror, input.apiKey)]
+    }
     const primary = normalizeBaseUrl(input.baseUrl) ?? CN_BASE_URL
     const mirror = primary === GLOBAL_BASE_URL ? CN_BASE_URL : GLOBAL_BASE_URL
     return [quotaRequest(mirror, input.apiKey)]
   },
 
-  parse(payload: unknown, _mode: UsageMode): UsageReading {
+  parse(payload: unknown, mode: UsageMode, input?: RequestInput): UsageReading {
+    if (mode === 'api') return parseBalance(payload, input)
     const root = asRecord(payload)
     if (root === undefined) throw new SourceError('parse', 'z.ai quota response is not a JSON object')
 

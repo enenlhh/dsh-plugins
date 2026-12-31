@@ -1,6 +1,7 @@
 import type { UsageMode, UsageReading } from '../shared/types.ts'
 import type { ResolvedTargetCredential } from './refresh.ts'
 import { readOpenAICosts } from './sources/openai.ts'
+import { readNewApiUsage } from './sources/newapi.ts'
 import type { RequestInput, SourceFailureKind, UsageRequest, UsageSource } from './sources/types.ts'
 import { SourceError } from './sources/types.ts'
 import type { UsageTarget } from './targets.ts'
@@ -37,6 +38,8 @@ export interface ReadInput {
   baseUrl?: string
   /** True when the endpoint is the user's explicit choice, so no mirror is tried. */
   pinnedBaseUrl?: boolean
+  /** Non-secret user ID paired with an admin credential (New API). */
+  userId?: string
 }
 
 /** A hung billing endpoint must not wedge the plugin's refresh loop. */
@@ -73,11 +76,12 @@ export async function readUsage(input: ReadInput, deps: ReaderDeps): Promise<Usa
     ...(input.secret === undefined ? {} : { secret: input.secret }),
     ...(input.baseUrl === undefined ? {} : { baseUrl: input.baseUrl }),
     ...(input.pinnedBaseUrl === true ? { pinnedBaseUrl: true } : {}),
+    ...(input.userId === undefined ? {} : { userId: input.userId }),
   }
-  if (input.source.id === 'openai' && input.mode === 'admin') {
+  if ((input.source.id === 'openai' && input.mode === 'admin') || input.source.id === 'newapi') {
     const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : undefined
-    const reading = await readOpenAICosts(requestInput, async request => {
+    const fetchPage = async (request: UsageRequest): Promise<unknown> => {
       ensureActive(deps.signal)
       const remaining = deadline === undefined ? 0 : deadline - Date.now()
       if (deadline !== undefined && remaining <= 0) throw new SourceError('network', 'request timed out')
@@ -85,7 +89,10 @@ export async function readUsage(input: ReadInput, deps: ReaderDeps): Promise<Usa
       ensureActive(deps.signal)
       if (deadline !== undefined && Date.now() >= deadline) throw new SourceError('network', 'request timed out')
       return payload
-    }, deps.signal)
+    }
+    const reading = input.source.id === 'newapi'
+      ? await readNewApiUsage(requestInput, fetchPage, deps.signal)
+      : await readOpenAICosts(requestInput, fetchPage, deps.signal)
     ensureActive(deps.signal)
     if (deadline !== undefined && Date.now() >= deadline) throw new SourceError('network', 'request timed out')
     return reading
@@ -98,7 +105,7 @@ export async function readUsage(input: ReadInput, deps: ReaderDeps): Promise<Usa
     try {
       const payload = await fetchPayload(request, deps)
       ensureActive(deps.signal)
-      const reading = input.source.parse(payload, input.mode, requestInput)
+      const reading = input.source.parse(payload, input.mode, { ...requestInput, requestUrl: request.url })
       return await mergeSupplements(reading, input.source, requestInput, deps)
     } catch (error) {
       ensureActive(deps.signal)
@@ -131,7 +138,7 @@ async function mergeSupplements(
     try {
       const payload = await fetchPayload(supplement.request, deps)
       ensureActive(deps.signal)
-      const extra = supplement.parse(payload, requestInput.mode, requestInput)
+      const extra = supplement.parse(payload, requestInput.mode, { ...requestInput, requestUrl: supplement.request.url })
       merged.balances.push(...(extra.balances ?? []))
       merged.windows.push(...(extra.windows ?? []))
       if (merged.currentMonthSpend === undefined && extra.currentMonthSpend !== undefined) {
@@ -231,6 +238,7 @@ export function createTargetReader(deps: ReaderDeps) {
         ...(credentials.secret === undefined ? {} : { secret: credentials.secret.value }),
         ...(credentials.baseUrl === undefined ? {} : { baseUrl: credentials.baseUrl }),
         ...(credentials.baseUrlPinned === true ? { pinnedBaseUrl: true } : {}),
+        ...(target.userId === undefined ? {} : { userId: target.userId }),
       },
       signal === undefined ? deps : { ...deps, signal },
     )

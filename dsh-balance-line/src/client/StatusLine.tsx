@@ -4,7 +4,7 @@ import { describeStatus, OPENAI_BILLING_URL, type ModelStatus, type Severity, ty
 import { resolveProvider } from '../shared/providers.ts'
 import type { BalanceLineConfig } from '../shared/config.ts'
 import type { BalanceLineSnapshotSource } from './status-source.ts'
-import { statusParts, SEPARATOR, type StatusPart } from './status-text.ts'
+import { modeLabelFor, statusParts, SEPARATOR, type StatusPart } from './status-text.ts'
 import { useNow, useSettingsValue, useStoreState } from './hooks.ts'
 import type { ModelSelectionProjectionLike, SettingsSource, Translate } from './context.ts'
 
@@ -148,6 +148,7 @@ function renderPart(part: StatusPart, t: Translate, key: number) {
       )
     case 'balance':
     case 'spend':
+    case 'usage':
       return (
         <span key={key} style={{ color: 'var(--dsw-alias-label-secondary)' }}>
           {part.text}
@@ -225,6 +226,7 @@ export function StatusLine(props: StatusLineProps) {
     resolveProvider({
       provider: current.provider, config, catalog: state.catalog,
       endpointHint: state.endpointHints?.[current.provider],
+      ...(state.keyEnvs?.[current.provider] === undefined ? {} : { ownerKeyEnv: state.keyEnvs[current.provider] }),
     }),
     state.catalog.length === 0,
   )
@@ -254,7 +256,7 @@ export function StatusLine(props: StatusLineProps) {
     ...(snapshot === undefined ? {} : { fetchedAt: snapshot.fetchedAt }),
     ...(sourceLabel === '' ? {} : { sourceLabel }),
     ...(status.kind === 'ready'
-      ? { modeLabel: status.mode === 'account' ? t('modeAccount') : status.mode === 'api' ? t('modeApi') : status.mode === 'admin' ? t('modeAdmin') : t('modeCodingPlan') }
+      ? { modeLabel: modeLabelFor(status.sourceId, status.mode, t) }
       : {}),
   })
   if (fullParts.length === 0) return null

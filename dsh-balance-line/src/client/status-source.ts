@@ -18,6 +18,7 @@ export interface BalanceLineSnapshotSource {
     error: string | undefined
     catalog: SourceCatalog
     endpointHints?: Record<string, string>
+    keyEnvs?: Record<string, string>
     snapshots: Record<string, UsageSnapshot>
     credentials: Record<string, CredentialDescription>
   }

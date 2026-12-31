@@ -56,7 +56,7 @@ test('admin is explicit, normalizes only its own ref, and never inherits inferen
   assert.equal(official.mode, 'admin')
   assert.equal(official.apiKeyRef, 'MY_ADMIN_KEY')
   assert.equal(official.baseUrl, 'https://api.openai.com')
-  assert.equal(official.key, 'openai:admin')
+  assert.match(official.key ?? '', /^openai:admin:[0-9a-f]{16}$/)
   const missing = normalizeConfig({ providers: { openai: { mode: 'admin', apiKeyRef: 'INFERENCE' } } })
   assert.equal(resolveProvider({ provider: 'openai', config: missing, catalog: toSourceCatalog() }).apiKeyRef, undefined)
   for (const mode of ['auto', 'api', 'account', 'coding-plan'] as const) {
@@ -64,18 +64,30 @@ test('admin is explicit, normalizes only its own ref, and never inherits inferen
   }
 })
 
-test('Admin stays opt-in even without informational metadata and cannot be repurposed by another source', () => {
+test('Admin stays opt-in, is never chosen automatically, and cannot be used by sources that do not declare it', () => {
   const catalog = toSourceCatalog().map(({ unavailable: _unavailable, ...source }) => source)
   const automatic = resolveProvider({ provider: 'openai', config: normalizeConfig({}), catalog })
   assert.equal(automatic.mode, null)
   assert.equal(automatic.reason, 'unsupported')
+  // A source whose declared modes omit `admin` cannot serve admin even if a user pins mode: 'admin'.
   const other = resolveProvider({
-    provider: 'other',
-    config: normalizeConfig({ providers: { other: { sourceId: 'other', mode: 'admin', adminKeyRef: 'MANUAL_ADMIN' } } }),
-    catalog: [{ ...catalog.find(source => source.id === 'openai')!, id: 'other' }],
+    provider: 'deepseek',
+    config: normalizeConfig({ providers: { deepseek: { sourceId: 'deepseek', mode: 'admin', adminKeyRef: 'MANUAL_ADMIN' } } }),
+    catalog,
   })
   assert.equal(other.mode, null)
   assert.equal(other.reason, 'unsupported')
+  // Sources that declare `admin` (New API, MiniMax) still never select it in auto mode.
+  for (const sourceId of ['newapi', 'minimax']) {
+    const source = catalog.find(candidate => candidate.id === sourceId)!
+    const auto = resolveProvider({
+      provider: sourceId,
+      config: normalizeConfig({ providers: { [sourceId]: { sourceId, mode: 'auto', adminKeyRef: 'MANUAL_ADMIN' } } }),
+      catalog,
+      endpointHint: sourceId === 'newapi' ? 'https://relay.example/v1' : 'https://api.minimax.io/v1',
+    })
+    assert.notEqual(auto.mode, 'admin', `${sourceId} auto mode must not select admin`)
+  }
 })
 
 test('admin credential resolution considers only the manually selected ref, even if discovery supplies candidates', () => {
@@ -209,14 +221,16 @@ test('assembled plugin never discovers an Admin key and uses the selected key on
     })
     const report = await service.describeCredentials()
     const view = await service.getState(true)
-    const snapshot = view.snapshots['openai:admin']
+    const adminKey = Object.keys(view.snapshots)[0]!
+    const snapshot = view.snapshots[adminKey]
+    assert.equal(view.snapshots[adminKey]?.mode, 'admin')
     if (adminKeyRef === undefined) {
       assert.deepEqual(resolved, [])
       assert.deepEqual(described, [])
       assert.equal(requests.length, 0)
-      assert.deepEqual(report.credentials['openai:admin']?.candidates, [])
-      assert.equal(report.credentials['openai:admin']?.configured, false)
-      assert.equal(report.credentials['openai:admin']?.ref, undefined)
+      assert.deepEqual(report.credentials[adminKey]?.candidates, [])
+      assert.equal(report.credentials[adminKey]?.configured, false)
+      assert.equal(report.credentials[adminKey]?.ref, undefined)
       assert.equal(snapshot?.error?.kind, 'config')
     } else {
       assert.deepEqual(resolved, [adminKeyRef])

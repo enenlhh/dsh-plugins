@@ -143,9 +143,10 @@ test('volcengine secretKeyRef override signs with the chosen SK and skips infere
   try {
     const state = await h.service.getState(true)
     assert.equal(skUsed, 'CUSTOM_SK_B')
-    assert.equal(state.snapshots['volcengine:api']?.balances[0]?.amount, 128.5)
+    const snapshot = Object.values(state.snapshots).find(item => item.sourceId === 'volcengine' && item.mode === 'api')
+    assert.equal(snapshot?.balances[0]?.amount, 128.5)
     const report = await h.service.describeCredentials()
-    assert.equal(report.credentials['volcengine:api']?.secretRef, 'CUSTOM_SK_B')
+    assert.equal(Object.values(report.credentials).find(item => item.secretRef !== undefined)?.secretRef, 'CUSTOM_SK_B')
     assert.equal(JSON.stringify({ state, report }).includes('SK-alt-account-b'), false)
   } finally {
     h.dispose()
@@ -289,7 +290,7 @@ test('custom-origin providers without owner apiKeyEnv never send official keys (
   try {
     // Sub2API protocol fields use wallet balance; custom fetch returns balance: 7.
     const state = await ownerRelay.service.getState(true)
-    assert.equal(state.snapshots['sub2api:api']?.balances[0]?.amount, 7)
+    assert.equal(Object.values(state.snapshots)[0]?.balances[0]?.amount, 7)
   } finally {
     ownerRelay.dispose()
   }

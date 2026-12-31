@@ -20,6 +20,8 @@ export interface ProviderConfigEntry {
   secretKeyRef?: string
   /** Explicit organization Admin credential; never inherits inference refs. */
   adminKeyRef?: string
+  /** Non-secret numeric user ID paired with an admin credential (New API account mode). */
+  userId?: string
 }
 
 export interface RefreshConfig {
@@ -141,6 +143,11 @@ function normalizeProviders(value: unknown): Record<string, ProviderConfigEntry>
     if (secretKeyRef !== '') normalized.secretKeyRef = secretKeyRef
     const adminKeyRef = cleanString(entry.adminKeyRef)
     if (adminKeyRef !== '') normalized.adminKeyRef = adminKeyRef
+    // Accept an integer literal in a hand-edited JSON settings file as well as a string.
+    const userId = typeof entry.userId === 'number' && Number.isSafeInteger(entry.userId) && entry.userId >= 0
+      ? String(entry.userId)
+      : cleanString(entry.userId)
+    if (userId !== '') normalized.userId = userId
 
     setOwn(providers, id, normalized)
   }
@@ -185,6 +192,7 @@ export function normalizeConfig(raw: unknown): BalanceLineConfig {
 const PROVIDER_HINTS: ReadonlyArray<{ sourceId: string; pattern: RegExp }> = [
   // The gateway owns the balance, regardless of the model vendor in its route id.
   { sourceId: 'sub2api', pattern: /sub-?2-?api/ },
+  { sourceId: 'newapi', pattern: /new[-_]?api/ },
   // Same rule for OpenRouter: `openrouter-deepseek` relays bill against OpenRouter credits.
   { sourceId: 'openrouter', pattern: /openrouter/ },
   { sourceId: 'zai', pattern: /(zai|zhipu|bigmodel|glm)/ },
@@ -198,6 +206,24 @@ const PROVIDER_HINTS: ReadonlyArray<{ sourceId: string; pattern: RegExp }> = [
 
 /** Volcengine auto-detection accepts only these exact route ids (case-insensitive). */
 const VOLCENGINE_PROVIDER_IDS: ReadonlySet<string> = new Set(['volces', 'volcengine'])
+/**
+ * MiMo queries fixed official hosts (`fixedBaseUrl`), so like Volcengine it must
+ * never bind to a route merely containing `mimo` (e.g. a third-party `mimo-relay`).
+ */
+const MIMO_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  'mimo', 'xiaomi-mimo', 'xiaomimimo', 'mimo-token-plan', 'xiaomi-mimo-token-plan',
+])
+
+/**
+ * New vendor sources use exact route-id sets (like Volcengine) rather than loose
+ * model-name substrings: a route named `minimax-m2` on a relay is a model label,
+ * not proof that its account is MiniMax official.
+ */
+const EXACT_SOURCE_PROVIDER_IDS: ReadonlyMap<string, string> = new Map([
+  ['siliconflow', 'siliconflow'], ['siliconflow-cn', 'siliconflow'], ['siliconflow-com', 'siliconflow'],
+  ['minimax', 'minimax'], ['minimax-cn', 'minimax'], ['minimax-io', 'minimax'],
+  ['stepfun', 'stepfun'], ['stepfun-cn', 'stepfun'], ['stepfun-ai', 'stepfun'],
+])
 
 const HOST_HINTS: ReadonlyArray<{ sourceId: string; pattern: RegExp }> = [
   { sourceId: 'deepseek', pattern: /(^|\.)api\.deepseek\.com$/ },
@@ -207,6 +233,10 @@ const HOST_HINTS: ReadonlyArray<{ sourceId: string; pattern: RegExp }> = [
   { sourceId: 'sub2api', pattern: /(^|\.)(sub2api\.org|pincc\.ai)$/ },
   { sourceId: 'openrouter', pattern: /(^|\.)openrouter\.ai$/ },
   { sourceId: 'volcengine', pattern: /(^|\.)(volces\.com|volcengineapi\.com)$/ },
+  { sourceId: 'siliconflow', pattern: /(^|\.)api\.siliconflow\.(cn|com)$/ },
+  { sourceId: 'minimax', pattern: /(^|\.)(api\.minimaxi\.com|api\.minimax\.cn|api\.minimax\.io)$/ },
+  { sourceId: 'stepfun', pattern: /(^|\.)api\.stepfun\.(com|ai)$/ },
+  { sourceId: 'mimo', pattern: /(^|\.)xiaomimimo\.com$/ },
 ]
 
 /** Exact official API host only: OpenAI-compatible gateway names do not count. */
@@ -233,19 +263,30 @@ export function suggestSourceId(providerId: string, baseUrl?: string): string | 
   if (isOfficialOpenAIEndpoint(baseUrl)) return 'openai'
   const normalized = providerId.trim().toLowerCase()
   if (VOLCENGINE_PROVIDER_IDS.has(normalized)) return 'volcengine'
+  if (MIMO_PROVIDER_IDS.has(normalized)) return 'mimo'
+  const exactSource = EXACT_SOURCE_PROVIDER_IDS.get(normalized)
+  if (exactSource !== undefined) return exactSource
+
+  // An exact known official endpoint host is stronger evidence than a loose model
+  // name in a route id (e.g. route `glm-4` or `minimax-m2` served by `openrouter.ai`).
+  if (baseUrl !== undefined) {
+    let host: string | undefined
+    try {
+      host = new URL(baseUrl.trim()).host.toLowerCase()
+    } catch {
+      host = undefined
+    }
+    if (host !== undefined) {
+      for (const hint of HOST_HINTS) {
+        if (hint.pattern.test(host)) return hint.sourceId
+      }
+    }
+  }
+
   for (const hint of PROVIDER_HINTS) {
     if (hint.pattern.test(normalized)) return hint.sourceId
   }
 
   if (baseUrl === undefined) return normalized === 'openai' || normalized === 'openai-official' ? 'openai' : undefined
-  let host: string
-  try {
-    host = new URL(baseUrl.trim()).host.toLowerCase()
-  } catch {
-    return undefined
-  }
-  for (const hint of HOST_HINTS) {
-    if (hint.pattern.test(host)) return hint.sourceId
-  }
   return undefined
 }

@@ -1,5 +1,5 @@
 import { normalizeConfig, type BalanceLineConfig } from '../shared/config.ts'
-import { resolveProvider } from '../shared/providers.ts'
+import { resolveProvider, type ProviderResolution } from '../shared/providers.ts'
 import type { UsageMode } from '../shared/types.ts'
 import { toSourceCatalog } from './catalog.ts'
 import { ALL_SOURCES, findSource } from './sources/index.ts'
@@ -23,6 +23,8 @@ export interface UsageTarget {
   secretKeyRef?: string
   /** Provider-declared refs captured with this target; values remain host-only. */
   preferredRefs?: readonly string[]
+  /** Non-secret user ID paired with an Admin credential (New API). */
+  userId?: string
 }
 
 export function targetKey(sourceId: string, mode: UsageMode): string {
@@ -39,15 +41,19 @@ export interface TargetOptions {
   providers?: readonly string[]
   /** Endpoint per provider, used only to sharpen the source suggestion. */
   endpointHints?: Readonly<Record<string, string>>
+  /** Owner-declared `apiKeyEnv` names per provider, used for instance identity. */
+  keyEnvs?: Readonly<Record<string, string>>
 }
 
 /**
  * The set of readings the plugin should keep fresh, in display order.
  *
- * Balance and quota are account-level, so several providers sharing one source
- * and mode collapse into a single target — the status line never shows the same
- * account twice. Providers that are hidden, map to no known source, or ask for a
- * mode the source cannot serve are skipped silently.
+ * Balance and quota are account-level, so providers resolving to the same account
+ * instance key collapse into a single target — the status line never shows the
+ * same account twice. Providers on different origins or explicit credential refs
+ * get distinct instance keys and never share a cached reading. Providers that are
+ * hidden, map to no known source, or ask for a mode the source cannot serve are
+ * skipped silently.
  */
 export function resolveTargets(
   rawConfig: BalanceLineConfig,
@@ -60,28 +66,27 @@ export function resolveTargets(
   const seen = new Set<string>()
 
   const push = (
-    sourceId: string,
-    mode: UsageMode,
-    endpoint?: { provider?: string; baseUrl?: string; pinned?: boolean; apiKeyRef?: string; secretKeyRef?: string },
+    resolution: ProviderResolution & { sourceId: string; mode: UsageMode; key: string },
   ): void => {
+    const { sourceId, mode, key } = resolution
     const source = sources.find(candidate => candidate.id === sourceId)
     if (source === undefined || !source.modes.includes(mode)) return
-    const key = targetKey(sourceId, mode)
-    // Account-level: the first provider that maps here owns the reading, so a
-    // second provider of the same source cannot silently change the endpoint.
+    // Only providers that resolve to the exact same account instance share a
+    // target; `key` comes from `resolveProvider` so Host and Client always agree.
     if (seen.has(key)) return
     seen.add(key)
     targets.push({
       key,
       sourceId,
-      provider: endpoint?.provider,
+      provider: resolution.provider,
       mode,
       // Fixed-origin signing sources always call their official host; carrying a
       // provider's model endpoint here would only dirty target/cache signatures.
-      ...(source.fixedBaseUrl === true || endpoint?.baseUrl === undefined ? {} : { baseUrl: endpoint.baseUrl }),
-      ...(source.fixedBaseUrl !== true && endpoint?.pinned === true ? { baseUrlPinned: true } : {}),
-      ...(endpoint?.apiKeyRef === undefined ? {} : { apiKeyRef: endpoint.apiKeyRef }),
-      ...(endpoint?.secretKeyRef === undefined ? {} : { secretKeyRef: endpoint.secretKeyRef }),
+      ...(source.fixedBaseUrl === true || resolution.baseUrl === undefined ? {} : { baseUrl: resolution.baseUrl }),
+      ...(source.fixedBaseUrl !== true && resolution.baseUrlPinned === true ? { baseUrlPinned: true } : {}),
+      ...(resolution.apiKeyRef === undefined ? {} : { apiKeyRef: resolution.apiKeyRef }),
+      ...(resolution.secretKeyRef === undefined ? {} : { secretKeyRef: resolution.secretKeyRef }),
+      ...(resolution.userId === undefined ? {} : { userId: resolution.userId }),
     })
   }
 
@@ -108,15 +113,10 @@ export function resolveTargets(
       config,
       catalog,
       ...(options.endpointHints?.[provider] === undefined ? {} : { endpointHint: options.endpointHints[provider] }),
+      ...(options.keyEnvs?.[provider] === undefined ? {} : { ownerKeyEnv: options.keyEnvs[provider] }),
     })
-    if (resolution.sourceId !== null && resolution.mode !== null) {
-      push(resolution.sourceId, resolution.mode, {
-        provider,
-        ...(resolution.baseUrl === undefined ? {} : { baseUrl: resolution.baseUrl }),
-        ...(resolution.baseUrlPinned === true ? { pinned: true } : {}),
-        ...(resolution.apiKeyRef === undefined ? {} : { apiKeyRef: resolution.apiKeyRef }),
-        ...(resolution.secretKeyRef === undefined ? {} : { secretKeyRef: resolution.secretKeyRef }),
-      })
+    if (resolution.sourceId !== null && resolution.mode !== null && resolution.key !== undefined) {
+      push({ ...resolution, sourceId: resolution.sourceId, mode: resolution.mode, key: resolution.key })
     }
   }
 

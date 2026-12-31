@@ -71,6 +71,10 @@ const snapshotSchema = z.object({
   mode: usageModeSchema,
   balances: z.array(balanceSchema),
   windows: z.array(quotaWindowSchema),
+  tokenUsage: z.object({
+    amount: z.number(),
+    currency: z.string(),
+  }).optional(),
   currentMonthSpend: z.object({
     amount: z.number().nullable(),
     currency: z.literal('USD'),
@@ -90,6 +94,11 @@ const catalogEntrySchema = z.object({
   requiresBaseUrl: z.boolean(),
   defaultBaseUrl: z.record(z.string(), z.string()),
   credentialRefs: z.record(z.string(), z.array(z.string())),
+  officialOrigins: z.record(z.string(), z.array(z.string())).optional(),
+  adminEditableBaseUrl: z.boolean().optional(),
+  adminOfficialOrigins: z.array(z.string()).optional(),
+  adminOriginMap: z.record(z.string(), z.string()).optional(),
+  adminRequiresUserId: z.boolean().optional(),
   secretCredentialRefs: z.record(z.string(), z.array(z.string())).optional(),
   fixedBaseUrl: z.boolean().optional(),
   unavailable: z.object({
@@ -120,6 +129,7 @@ export const balanceLineViewSchema = z.object({
   sources: z.array(catalogEntrySchema),
   snapshots: z.record(z.string(), snapshotSchema),
   endpointHints: z.record(z.string(), z.string()).optional(),
+  keyEnvs: z.record(z.string(), z.string()).optional(),
   checkedAt: z.number(),
 })
 

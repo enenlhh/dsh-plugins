@@ -20,6 +20,7 @@ export type StatusPart =
   | { kind: 'label'; text: string; stale: boolean; tooltip?: string }
   | { kind: 'age'; text: string; tooltip?: string }
   | { kind: 'balance'; text: string; currency: string; tooltip?: string }
+  | { kind: 'usage'; text: string; tooltip?: string }
   | { kind: 'spend'; text: string; tooltip?: string }
   | {
       kind: 'window'
@@ -43,6 +44,21 @@ export type StatusPart =
 
 /** Visual separator between the parts of one status line. */
 export const SEPARATOR = '·'
+
+/** Mode label tailored to the selected source (Admin and API mean different things per protocol). */
+export function modeLabelFor(sourceId: string | undefined, mode: string, t: Translate): string {
+  if (mode === 'account') return t('modeAccount')
+  if (mode === 'coding-plan') return t('modeCodingPlan')
+  if (mode === 'hidden') return t('modeHidden')
+  if (mode === 'auto') return t('modeAuto')
+  if (mode === 'admin') {
+    if (sourceId === 'newapi') return t('modeAdminNewApi')
+    if (sourceId !== undefined && sourceId !== 'openai') return t('modeAdminBalance')
+    return t('modeAdmin')
+  }
+  if (mode === 'api' && sourceId === 'newapi') return t('modeApiToken')
+  return t('modeApi')
+}
 
 /**
  * Turn the host's language-neutral segments into render-ready parts. Everything
@@ -129,6 +145,15 @@ export function statusParts(input: StatusPartsInput): StatusPart[] {
           text: segment.amount,
           currency: segment.currency,
           ...(tooltipOf([split, context]) === undefined ? {} : { tooltip: tooltipOf([split, context]) as string }),
+        })
+        break
+      }
+      case 'usage': {
+        const tooltip = tooltipOf([t('tipTokenUsageUnlimited'), context])
+        parts.push({
+          kind: 'usage',
+          text: t('tokenUsageLabel', { amount: segment.amount }),
+          ...(tooltip === undefined ? {} : { tooltip }),
         })
         break
       }

@@ -36,6 +36,7 @@ test('OpenAI catalog is RPC-safe and separates explicit Admin from the normal-ke
   assert.deepEqual(entry, {
     id: 'openai', displayName: 'OpenAI', modes: ['admin'], requiresBaseUrl: false,
     defaultBaseUrl: { admin: 'https://api.openai.com' }, credentialRefs: { admin: [] },
+    officialOrigins: { admin: ['https://api.openai.com'] },
     unavailable: { reason: 'openai-public-api', billingUrl: BILLING_URL },
   })
   const view = { sources, snapshots: {}, checkedAt: 0 }
@@ -63,10 +64,14 @@ test('a gateway override on the OpenAI provider is not guessed as Sub2API unless
   const unconfigured = normalizeConfig({ providers: { openai: { mode: 'api', baseUrl: 'https://gateway.example' } } })
   assert.deepEqual(resolveTargets(unconfigured, { providers: ['openai'] }), [])
   const gateway = normalizeConfig({ providers: { openai: { mode: 'api', sourceId: 'sub2api', baseUrl: 'https://gateway.example' } } })
-  assert.deepEqual(resolveTargets(gateway, { providers: ['openai'] }), [{
-    key: 'sub2api:api', sourceId: 'sub2api', provider: 'openai', mode: 'api',
+  const [gatewayTarget, ...rest] = resolveTargets(gateway, { providers: ['openai'] })
+  assert.equal(rest.length, 0)
+  assert.match(gatewayTarget?.key ?? '', /^sub2api:api:[0-9a-f]{16}$/)
+  const { key: _key, ...gatewayFields } = gatewayTarget ?? {}
+  assert.deepEqual(gatewayFields, {
+    sourceId: 'sub2api', provider: 'openai', mode: 'api',
     baseUrl: 'https://gateway.example', baseUrlPinned: true,
-  }])
+  })
   const official = normalizeConfig({ providers: { custom: {
     mode: 'api', sourceId: 'sub2api', baseUrl: 'https://api.openai.com/v1', apiKeyRef: 'FAKE_OPENAI_KEY',
   } } })

@@ -36,9 +36,10 @@ const monitorPayload = {
   },
 }
 
-test('zai offers coding-plan mode only and defaults to the China host', () => {
-  assert.deepEqual([...zai.modes], ['coding-plan'])
+test('zai offers coding-plan (default) and api balance modes and defaults to the China host', () => {
+  assert.deepEqual([...zai.modes], ['coding-plan', 'api'])
   assert.equal(zai.defaultBaseUrl('coding-plan'), 'https://open.bigmodel.cn')
+  assert.equal(zai.defaultBaseUrl('api'), 'https://open.bigmodel.cn')
 })
 
 test('zai builds an authenticated monitor request and honours an explicit endpoint', () => {
@@ -211,4 +212,27 @@ test('zai rejects payloads that carry no usable window', () => {
       `expected a parse failure for ${JSON.stringify(payload)}`,
     )
   }
+})
+
+test('zai api mode builds balance requests with origin-based URL and regional mirror', () => {
+  const req = zai.request({ mode: 'api', apiKey: 'k' })
+  assert.equal(req.url, 'https://open.bigmodel.cn/api/biz/account/query-customer-account-report')
+  assert.equal(req.headers.authorization, 'Bearer k')
+  assert.equal(zai.request({ mode: 'api', apiKey: 'k', baseUrl: 'https://api.z.ai/api/paas/v4' }).url, 'https://api.z.ai/api/biz/account/query-customer-account-report')
+  assert.deepEqual(zai.fallbackRequests?.({ mode: 'api', apiKey: 'k' }).map(r => r.url), ['https://api.z.ai/api/biz/account/query-customer-account-report'])
+  assert.deepEqual(zai.fallbackRequests?.({ mode: 'api', apiKey: 'k', baseUrl: 'https://api.z.ai', pinnedBaseUrl: true }), [])
+})
+
+test('zai api balance parse prefers availableBalance and follows the responding origin currency', () => {
+  const body = { code: 200, success: true, data: { balance: '50.00', availableBalance: '45.5', frozenBalance: '4.5' } }
+  assert.deepEqual(zai.parse(body, 'api', { mode: 'api', apiKey: 'k', requestUrl: 'https://open.bigmodel.cn/api/biz/account/query-customer-account-report' }), {
+    balances: [{ amount: 45.5, currency: 'CNY' }], windows: [],
+  })
+  assert.deepEqual(zai.parse(body, 'api', { mode: 'api', apiKey: 'k', requestUrl: 'https://api.z.ai/api/biz/account/query-customer-account-report' }), {
+    balances: [{ amount: 45.5, currency: 'USD' }], windows: [],
+  })
+  // Explicit currency in payload wins; missing amount fails rather than reporting zero.
+  assert.equal(zai.parse({ data: { balance: '1', currency: 'hkd' } }, 'api', { mode: 'api', apiKey: 'k' }).balances[0]?.currency, 'HKD')
+  assert.throws(() => zai.parse({ data: { frozenBalance: '1' } }, 'api'), SourceError)
+  assert.throws(() => zai.parse({ code: 1000, success: false, msg: '身份验证失败' }, 'api'), (error: unknown) => error instanceof SourceError && error.kind === 'auth')
 })

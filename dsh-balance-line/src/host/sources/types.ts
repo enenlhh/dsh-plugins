@@ -39,6 +39,10 @@ export interface RequestInput {
   pinnedBaseUrl?: boolean
   /** Captured reporting instant in epoch milliseconds; parsers never read a clock. */
   now?: number
+  /** Non-secret account user ID paired with an admin credential (e.g. New API user ID). */
+  userId?: string
+  /** URL of the concrete request whose payload is being parsed (set by the host when mirrors are tried). */
+  requestUrl?: string
 }
 
 /**
@@ -78,10 +82,20 @@ export interface UsageSource {
   secretRefs?(mode: UsageMode): readonly string[]
   /** Endpoint used for a mode when the user configures no override. */
   defaultBaseUrl(mode: UsageMode): string | undefined
+  /** Extra official regional origins for a mode (merged with `defaultBaseUrl` and mirror origins). */
+  officialOrigins?: Partial<Record<UsageMode, readonly string[]>>
   /** True when the endpoint must be supplied by the user (self-hosted services). */
   requiresBaseUrl?: boolean
   /** True when the adapter signs a fixed official endpoint and ignores `baseUrl`; endpoint edits must not affect targets or cache identity. */
   fixedBaseUrl?: boolean
+  /** True when Admin mode reads an endpoint supplied by the user/provider rather than a single fixed URL. */
+  adminEditableBaseUrl?: boolean
+  /** Official origins Admin reads may target when `adminEditableBaseUrl` is true; others fall back to `defaultBaseUrl('admin')`. */
+  adminOfficialOrigins?: readonly string[]
+  /** Official origin aliases mapped to an allowlisted Admin origin before the allowlist check. */
+  adminOriginMap?: Readonly<Record<string, string>>
+  /** True when Admin mode requires `userId` in addition to the Admin credential. */
+  adminRequiresUserId?: boolean
   /** False for keyless sources; defaults to true. */
   requiresApiKey?: boolean
   request(input: RequestInput): UsageRequest

@@ -9,6 +9,7 @@ export interface BalanceLineClientState {
   status: 'idle' | 'loading' | 'ready' | 'error'
   catalog: SourceCatalog
   endpointHints?: Record<string, string>
+  keyEnvs?: Record<string, string>
   snapshots: Record<string, UsageSnapshot>
   credentials: Record<string, CredentialDescription>
   checkedAt: number | undefined
@@ -151,6 +152,7 @@ export class BalanceLineClientStore {
           status: 'ready',
           catalog: result.value.sources,
           endpointHints: result.value.endpointHints ?? {},
+          keyEnvs: result.value.keyEnvs ?? {},
           snapshots: result.value.snapshots,
           checkedAt: result.value.checkedAt,
           error: undefined,

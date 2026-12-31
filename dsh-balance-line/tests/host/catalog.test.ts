@@ -17,6 +17,7 @@ test('toSourceCatalog turns adapters into plain JSON the browser can consume', (
     requiresBaseUrl: false,
     defaultBaseUrl: { api: 'https://api.deepseek.com', account: 'https://platform.deepseek.com' },
     credentialRefs: { api: ['DEEPSEEK_API_KEY'], account: [] },
+    officialOrigins: { api: ['https://api.deepseek.com'], account: ['https://platform.deepseek.com'] },
   })
 
   assert.deepEqual(kimi?.credentialRefs, {
@@ -38,6 +39,7 @@ test('the settings-page catalog lists OpenCode Zen Go as a coding-plan source', 
     requiresBaseUrl: false,
     defaultBaseUrl: { 'coding-plan': 'https://opencode.ai' },
     credentialRefs: { 'coding-plan': ['OPENCODE_GO_API_KEY', 'OPENCODE_API_KEY'] },
+    officialOrigins: { 'coding-plan': ['https://opencode.ai'] },
   })
 })
 

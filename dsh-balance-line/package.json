@@ -1,9 +1,9 @@
 {
   "name": "dsh-balance-line",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "packageManager": "npm@11.17.0",
   "type": "module",
-  "description": "Shows provider balances or coding-plan quota above the composer: DeepSeek, z.ai/GLM, Kimi/Moonshot, OpenCode Zen Go, Sub2API, OpenAI (admin spend), Volcengine and OpenRouter.",
+  "description": "Shows provider balances, API-key quotas or coding-plan quota above the composer: DeepSeek, z.ai/GLM, Kimi/Moonshot, OpenCode Zen Go, Sub2API, New API, OpenAI (admin spend), Volcengine, OpenRouter, SiliconFlow, MiniMax, StepFun and Xiaomi MiMo.",
   "license": "MIT",
   "engines": {
     "node": ">=20",
@@ -99,7 +99,12 @@
     "quota",
     "coding-plan",
     "openrouter",
-    "volcengine"
+    "volcengine",
+    "newapi",
+    "siliconflow",
+    "minimax",
+    "stepfun",
+    "mimo"
   ],
   "repository": {
     "type": "git",

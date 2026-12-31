@@ -13,6 +13,7 @@ import { resolveProvider } from '../../src/shared/providers.ts'
 import type { SourceCatalog } from '../../src/shared/display.ts'
 import type { CredentialReport } from '../../src/shared/rpc.ts'
 import type { CredentialsRemoteLike, SettingsPathOp } from '../../src/client/context.ts'
+import { resolvedKey } from '../support/instance-keys.ts'
 
 const translate = (key: string, params?: Record<string, unknown>) => {
   let value = (en as Record<string, string>)[key] ?? key
@@ -221,9 +222,10 @@ test('an in-flight credential update disables controls and coalesces repeated sa
 
 test('saving a key uses the accepted explicit provider ref with positively confirmed permission', async context => {
   const saved: Array<{ ref: string; value: string }> = []
+  const value = { providers: { deepseek: { mode: 'api', apiKeyRef: 'TEAM_KEY' } } }
   const { renderer, refreshes } = await page(context, {
-    value: { providers: { deepseek: { mode: 'api', apiKeyRef: 'TEAM_KEY' } } },
-    report: { credentials: { 'deepseek:api': { configured: false, ref: 'TEAM_KEY', writable: true,
+    value,
+    report: { credentials: { [resolvedKey('deepseek', value.providers)]: { configured: false, ref: 'TEAM_KEY', writable: true,
       candidates: [{ ref: 'TEAM_KEY', configured: false, writable: true }] } } },
     credentials: {
       describe: async () => ({ ok: true, value: {} }),
@@ -241,10 +243,13 @@ test('saving a key uses the accepted explicit provider ref with positively confi
 
 test('an unsubmitted masked key draft cannot cross into a newly saved and confirmed credential ref', async context => {
   const saved: Array<{ ref: string; value: string }> = []
-  const report: CredentialReport = { credentials: { 'deepseek:api': { configured: false, ref: 'OLD_KEY', writable: true,
+  const initialProviders = { deepseek: { mode: 'api', apiKeyRef: 'OLD_KEY' } }
+  const nextProviders = { deepseek: { mode: 'api', apiKeyRef: 'NEW_KEY' } }
+  const nextKey = resolvedKey('deepseek', nextProviders)
+  const report: CredentialReport = { credentials: { [resolvedKey('deepseek', initialProviders)]: { configured: false, ref: 'OLD_KEY', writable: true,
     candidates: [{ ref: 'OLD_KEY', configured: false, writable: true }] } } }
   const { renderer, store, form } = await page(context, {
-    value: { providers: { deepseek: { mode: 'api', apiKeyRef: 'OLD_KEY' } } }, report,
+    value: { providers: initialProviders }, report,
     credentials: {
       describe: async () => ({ ok: true, value: {} }),
       set: async (ref, value) => { saved.push({ ref, value }); return { ok: true, value: undefined } },
@@ -256,8 +261,8 @@ test('an unsubmitted masked key draft cannot cross into a newly saved and confir
   assert.equal(button(renderer, 'Save key now').props.disabled, true)
   await act(async () => { button(renderer, 'Save settings').props.onClick(); await flush() })
   assert.equal(form.getSnapshot().value.providers.deepseek?.apiKeyRef, 'NEW_KEY')
-  report.credentials['deepseek:api'] = { configured: false, ref: 'NEW_KEY', writable: true,
-    candidates: [{ ref: 'NEW_KEY', configured: false, writable: true }] }
+  report.credentials = { [nextKey]: { configured: false, ref: 'NEW_KEY', writable: true,
+    candidates: [{ ref: 'NEW_KEY', configured: false, writable: true }] } }
   await act(async () => { await store.refreshCredentials() })
   assert.equal(password(renderer).props.disabled, false)
   assert.equal(password(renderer).props.value, '', 'the old target draft is not displayed for the new target')
@@ -525,7 +530,7 @@ test('read-only configuration disables provider edits without changing credentia
 
 const ADMIN_PAGE = {
   catalog: [{ id: 'openai', displayName: 'OpenAI', modes: ['admin'], requiresBaseUrl: false,
-    defaultBaseUrl: {}, credentialRefs: {}, unavailable: { reason: 'openai-public-api', billingUrl: 'https://platform.openai.com/settings/organization/billing/overview' } }] as SourceCatalog,
+    defaultBaseUrl: { admin: 'https://api.openai.com' }, credentialRefs: {}, unavailable: { reason: 'openai-public-api', billingUrl: 'https://platform.openai.com/settings/organization/billing/overview' } }] as SourceCatalog,
   groups: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'm', name: 'Model' }] }],
 }
 
@@ -540,11 +545,12 @@ test('invalid credential names show the DSH grammar and cannot save settings or 
     const ref = admin ? 'ORG_ADMIN' : 'DEEPSEEK_API_KEY'
     const saved: string[] = []
     const cleared: string[] = []
+    const entry = { mode: admin ? 'admin' : 'api', [field]: ref }
     const { renderer, writes } = await page(context, {
       ...(admin ? ADMIN_PAGE : {}),
       groups: [{ id: provider, name: provider, models: [{ id: 'm', name: 'Model' }] }],
-      value: { providers: { [provider]: { mode: admin ? 'admin' : 'api', [field]: ref } } },
-      report: { credentials: { [`${provider}:${admin ? 'admin' : 'api'}`]: {
+      value: { providers: { [provider]: entry } },
+      report: { credentials: { [resolvedKey(provider, { [provider]: entry })]: {
         configured: true, ref, writable: true, candidates: [{ ref, configured: true, writable: true }],
       } } },
       credentials: {
@@ -590,14 +596,15 @@ test('a previously saved invalid ref cannot write even if credential metadata sa
   const { renderer } = await page(context, {
     ...ADMIN_PAGE,
     value: { providers: { openai: { mode: 'admin', adminKeyRef: ref } } },
-    report: { credentials: { 'openai:admin': { configured: true, ref, writable: true,
-      candidates: [{ ref, configured: true, writable: true }] } } },
+    report: { credentials: { [resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: ref } })]: { configured: true, ref, writable: true,
+      candidates: [{ ref, configured: true, source: 'store', writable: true }] } } },
     credentials: {
       describe: async () => ({ ok: true, value: {} }),
       set: async () => { writes++; return { ok: true, value: undefined } },
       unset: async () => { writes++; return { ok: true, value: undefined } },
     },
   })
+  assert.match(text(renderer), /Configured \(store\)/, 'credential description must be matched to this target, not missed')
   assert.equal(password(renderer).props.disabled, true)
   assert.match(text(renderer), /Credential names must start with a letter or underscore/)
   act(() => password(renderer).props.onChange({ target: { value: 'fake-admin-key' } }))
@@ -640,7 +647,9 @@ test('an Admin key target cannot be inferred from ordinary refs or writable cred
 test('Admin ref drafts block key writes, Reset restores the target, and a saved new target cannot inherit a masked key', async context => {
   const saved: Array<{ ref: string; value: string }> = []
   const cleared: string[] = []
-  const report: CredentialReport = { credentials: { 'openai:admin': { configured: true, ref: 'ADMIN_A', writable: true,
+  const keyA = resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'ADMIN_A' } })
+  const keyB = resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'ADMIN_B' } })
+  const report: CredentialReport = { credentials: { [keyA]: { configured: true, ref: 'ADMIN_A', writable: true,
     candidates: [{ ref: 'ADMIN_A', configured: true, writable: true }, { ref: 'ADMIN_B', configured: false, writable: true }] } } }
   const { renderer, writes, form, store } = await page(context, {
     ...ADMIN_PAGE,
@@ -665,8 +674,8 @@ test('Admin ref drafts block key writes, Reset restores the target, and a saved 
   assert.deepEqual(writes, [])
   act(() => adminRef(renderer).props.onChange({ target: { value: 'ADMIN_B' } }))
   await act(async () => { button(renderer, 'Save settings').props.onClick(); await flush() })
-  report.credentials['openai:admin'] = { configured: false, ref: 'ADMIN_B', writable: true,
-    candidates: [{ ref: 'ADMIN_B', configured: false, writable: true }] }
+  report.credentials = { [keyB]: { configured: false, ref: 'ADMIN_B', writable: true,
+    candidates: [{ ref: 'ADMIN_B', configured: false, writable: true }] } }
   await act(async () => { await store.refreshCredentials() })
   assert.equal(form.getSnapshot().value.providers.openai?.adminKeyRef, 'ADMIN_B')
   assert.equal(form.getSnapshot().value.providers.openai?.apiKeyRef, 'INFERENCE_KEY')
@@ -686,7 +695,7 @@ for (const writable of [undefined, false, true]) {
     const { renderer, writes } = await page(context, {
       ...ADMIN_PAGE, writable: false,
       value: { providers: { openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } } },
-      report: { credentials: { 'openai:admin': { configured: true, ref: 'ORG_ADMIN', writable,
+      report: { credentials: { [resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } })]: { configured: true, ref: 'ORG_ADMIN', writable,
         candidates: [{ ref: 'ORG_ADMIN', configured: true, writable }] } } },
       credentials: {
         describe: async () => ({ ok: true, value: {} }),
@@ -713,7 +722,7 @@ test('pending Admin credential writes coalesce events and display Reset does not
   const { renderer, writes } = await page(context, {
     ...ADMIN_PAGE,
     value: { providers: { openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } } },
-    report: { credentials: { 'openai:admin': { configured: true, ref: 'ORG_ADMIN', writable: true,
+    report: { credentials: { [resolvedKey('openai', { openai: { mode: 'admin', adminKeyRef: 'ORG_ADMIN' } })]: { configured: true, ref: 'ORG_ADMIN', writable: true,
       candidates: [{ ref: 'ORG_ADMIN', configured: true, writable: true }] } } },
     credentials: {
       describe: async () => ({ ok: true, value: {} }),

@@ -5,10 +5,10 @@ import { DEFAULT_CONFIG, normalizeConfig, suggestSourceId } from '../../src/shar
 import { ALL_SOURCES, findSource } from '../../src/host/sources/index.ts'
 import { resolveTargets, targetKey } from '../../src/host/targets.ts'
 
-test('the source registry exposes every v1 source by id', () => {
+test('the source registry exposes every shipped source by id', () => {
   assert.deepEqual(
     ALL_SOURCES.map(source => source.id).sort(),
-    ['deepseek', 'kimi', 'openai', 'opencode', 'openrouter', 'sub2api', 'volcengine', 'zai'],
+    ['deepseek', 'kimi', 'mimo', 'minimax', 'newapi', 'openai', 'opencode', 'openrouter', 'siliconflow', 'stepfun', 'sub2api', 'volcengine', 'zai'],
   )
   assert.equal(findSource('zai')?.displayName, 'z.ai / GLM')
   assert.equal(findSource('opencode')?.displayName, 'OpenCode Zen Go')

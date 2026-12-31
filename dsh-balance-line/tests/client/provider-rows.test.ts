@@ -193,7 +193,7 @@ test('reorderProviders swaps neighbours and refuses to move past either end', ()
 
 test('OpenAI offers explicit Admin mode without selecting it automatically or reusing an inference credential', () => {
   const catalog: SourceCatalog = [...CATALOG, { id: 'openai', displayName: 'OpenAI', modes: ['admin'], requiresBaseUrl: false,
-    defaultBaseUrl: {}, credentialRefs: {}, unavailable: { reason: 'openai-public-api', billingUrl: 'https://platform.openai.com/settings/organization/billing/overview' } }]
+    defaultBaseUrl: { admin: 'https://api.openai.com' }, credentialRefs: {}, unavailable: { reason: 'openai-public-api', billingUrl: 'https://platform.openai.com/settings/organization/billing/overview' } }]
   const models = [{ provider: 'openai', providerName: 'OpenAI', model: 'm', name: 'Model' }]
   const automatic = buildProviderRows({ models, config: DEFAULT_CONFIG, catalog })[0]!
   assert.deepEqual(automatic.modes, ['auto', 'admin', 'hidden'])
@@ -203,7 +203,7 @@ test('OpenAI offers explicit Admin mode without selecting it automatically or re
     openai: { mode: 'admin', sourceId: 'openai', adminKeyRef: 'ORG_ADMIN', apiKeyRef: 'INFERENCE_KEY', baseUrl: 'https://gateway.example' },
   } }) })[0]!
   assert.equal(configured.selected, 'admin')
-  assert.equal(configured.resolution.key, 'openai:admin')
+  assert.match(configured.resolution.key ?? '', /^openai:admin:[0-9a-f]{16}$/)
   assert.equal(configured.resolution.apiKeyRef, 'ORG_ADMIN')
   assert.equal(configured.resolution.baseUrl, 'https://api.openai.com')
   // Admin transport is fixed, but Admin mode alone must not reclassify a gateway as official OpenAI.

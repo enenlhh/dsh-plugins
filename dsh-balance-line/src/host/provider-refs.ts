@@ -43,7 +43,9 @@ export function providerCredentialRefs(input: ProviderCredentialRefsInput): stri
     if (input.mode !== undefined && resolution.mode !== input.mode) return []
     if (input.baseUrl !== undefined) {
       const targetOrigin = originOf(input.baseUrl)
-      const declaredOrigin = originOf(baseUrl)
+      // A profile that omits `baseURL` uses its built-in default endpoint, which is
+      // the target origin when it resolves here — do not treat it as a mismatch.
+      const declaredOrigin = originOf(baseUrl) ?? targetOrigin
       if (targetOrigin === undefined || declaredOrigin === undefined || targetOrigin !== declaredOrigin) return []
     }
     ref = profile.apiKeyEnv
@@ -53,6 +55,22 @@ export function providerCredentialRefs(input: ProviderCredentialRefsInput): stri
     ref = asRecord(input.deepseekSettings)?.apiKeyEnv
   }
   return typeof ref === 'string' && ref.trim() !== '' ? [ref.trim()] : []
+}
+
+/**
+ * The `apiKeyEnv` ref names each DSH provider declares (names only, never values).
+ * Shared with the browser over RPC so both halves compute the same instance key.
+ */
+export function providerKeyEnvs(piAiSettings: unknown): Record<string, string> {
+  const providers = asRecord(asRecord(piAiSettings)?.providers)
+  const result: Record<string, string> = {}
+  if (providers === undefined) return result
+  for (const [providerId, raw] of Object.entries(providers)) {
+    if (providerId === '__proto__' || providerId === 'constructor' || providerId === 'prototype') continue
+    const ref = asRecord(raw)?.apiKeyEnv
+    if (typeof ref === 'string' && ref.trim() !== '') result[providerId] = ref.trim()
+  }
+  return result
 }
 
 /**

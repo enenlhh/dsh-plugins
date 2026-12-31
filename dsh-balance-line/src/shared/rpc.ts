@@ -46,6 +46,8 @@ export interface BalanceLineView {
   snapshots: Record<string, UsageSnapshot>
   /** Scheme and host only; never URL credentials, query parameters or keys. */
   endpointHints?: Record<string, string>
+  /** Provider-declared credential ref names (e.g. `apiKeyEnv`), never secret values. */
+  keyEnvs?: Record<string, string>
   checkedAt: number
 }
 
