@@ -430,3 +430,45 @@ test('OpenAI later-page HTTP, transport, JSON and amount failures remain atomic 
     assert.equal(calls, 2)
   }
 })
+
+test('readUsage merges a source supplement into the primary reading without exposing identity', async () => {
+  const { openrouter } = await import('../../src/host/sources/openrouter.ts')
+  const { fetch, calls } = fetchStub(url => ({
+    ok: true,
+    status: 200,
+    body: url.endsWith('/api/v1/key')
+      ? { data: { creator_user_id: 'private-user', free_model_daily_requests: { used: 14, limit: 1000 } } }
+      : { data: { total_credits: 20, total_usage: 15.5 } },
+  }))
+
+  const reading = await readUsage({ source: openrouter, mode: 'api', apiKey: 'k' }, { fetch, now: () => Date.UTC(2026, 11, 31, 23, 30) })
+
+  assert.deepEqual(calls.map(call => call.url), ['https://openrouter.ai/api/v1/credits', 'https://openrouter.ai/api/v1/key'])
+  assert.deepEqual(reading.balances, [{ amount: 4.5, currency: 'USD' }])
+  assert.deepEqual(reading.windows, [{
+    id: 'free-day',
+    usedPercent: 1.4,
+    used: 14,
+    limit: 1000,
+    resetsAt: Date.UTC(2027, 0, 1),
+  }])
+  assert.equal(JSON.stringify(reading).includes('private-user'), false)
+})
+
+test('readUsage keeps the primary reading when a supplement fails or is unparseable', async () => {
+  const { openrouter } = await import('../../src/host/sources/openrouter.ts')
+  for (const keyResponse of [
+    { ok: false, status: 500 },
+    { ok: true, status: 200, body: { data: {} } },
+  ]) {
+    const { fetch, calls } = fetchStub(url => url.endsWith('/api/v1/key')
+      ? keyResponse
+      : { ok: true, status: 200, body: { data: { total_credits: 20, total_usage: 15.5 } } })
+
+    const reading = await readUsage({ source: openrouter, mode: 'api', apiKey: 'k' }, { fetch, now: () => 0 })
+
+    assert.equal(calls.length, 2)
+    assert.deepEqual(reading.balances, [{ amount: 4.5, currency: 'USD' }])
+    assert.deepEqual(reading.windows, [])
+  }
+})

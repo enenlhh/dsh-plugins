@@ -993,9 +993,11 @@ async function readOpenAICosts(input, fetchPage, signal) {
 * answers 402), and a negative remainder is kept as-is rather than clamped so the status
 * line shows the debt. Older documentation spells the same figures `limit` / `usage` /
 * `limit_remaining`; those shapes are accepted too, and a payload with none of them is a
-* `parse` failure rather than an invented zero. The sibling `GET /api/v1/key` also carries
-* `free_model_daily_requests` but exposes account identity, so it is deliberately not read
-* (see docs/backlog.md). Shape verified against the live API on 2026-12-31.
+* `parse` failure rather than an invented zero. The sibling `GET /api/v1/key` is read as a
+* supplement only for `free_model_daily_requests` (used/limit, resetting at the next UTC
+* midnight); every other field of that response — `creator_user_id`, `workspace_id` and the
+* rest of the account identity — is discarded in the Host and never reaches the reading or
+* RPC. Shape verified against the live API on 2026-12-31.
 *
 * Like every adapter here, this one receives the provider endpoint's ORIGIN as
 * `baseUrl` (`resolveProvider` keeps only `originOf(endpoint)`), so the default base is
@@ -1005,6 +1007,8 @@ async function readOpenAICosts(input, fetchPage, signal) {
 */
 const DEFAULT_BASE_URL = "https://openrouter.ai";
 const CREDITS_PATH = "/api/v1/credits";
+const KEY_PATH = "/api/v1/key";
+const FREE_WINDOW_ID = "free-day";
 function asRecord$4(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
@@ -1023,6 +1027,21 @@ function remainingCredits(data) {
 	const usage = toFiniteNumber(data.usage);
 	if (limit !== void 0 && usage !== void 0) return limit - usage;
 }
+/** Daily free-model request quota, normalized to a one-day window. */
+function freeRequestWindows(payload, now) {
+	const free = asRecord$4(asRecord$4(asRecord$4(payload)?.data)?.free_model_daily_requests);
+	const used = toFiniteNumber(free?.used);
+	const limit = toFiniteNumber(free?.limit);
+	if (free === void 0 || used === void 0 || limit === void 0 || used < 0 || limit <= 0) throw new SourceError("parse", "OpenRouter key response carries no usable free_model_daily_requests");
+	const resetsAt = now !== void 0 && Number.isFinite(now) ? (Math.floor(now / 864e5) + 1) * 864e5 : void 0;
+	return [{
+		id: FREE_WINDOW_ID,
+		usedPercent: clampPercent(used / limit * 100),
+		used,
+		limit,
+		...resetsAt === void 0 ? {} : { resetsAt }
+	}];
+}
 /** OpenRouter credits: one bearer token, one account-wide USD remainder. */
 const openrouter = {
 	id: "openrouter",
@@ -1038,6 +1057,21 @@ const openrouter = {
 				accept: "application/json"
 			}
 		};
+	},
+	supplements(input) {
+		return [{
+			request: {
+				url: `${creditsOrigin(input.baseUrl)}${KEY_PATH}`,
+				headers: {
+					authorization: `Bearer ${input.apiKey}`,
+					accept: "application/json"
+				}
+			},
+			parse: (payload, _mode, requestInput) => ({
+				balances: [],
+				windows: freeRequestWindows(payload, requestInput?.now)
+			})
+		}];
 	},
 	parse(payload) {
 		const data = asRecord$4(asRecord$4(payload)?.data);
@@ -1857,7 +1891,7 @@ async function readUsage(input, deps) {
 		try {
 			const payload = await fetchPayload(request, deps);
 			ensureActive(deps.signal);
-			return input.source.parse(payload, input.mode, requestInput);
+			return await mergeSupplements(input.source.parse(payload, input.mode, requestInput), input.source, requestInput, deps);
 		} catch (error) {
 			ensureActive(deps.signal);
 			const failure = toSourceError(error);
@@ -1866,6 +1900,29 @@ async function readUsage(input, deps) {
 		}
 	}
 	throw failures.find((failure) => failure.kind !== "network") ?? failures[0] ?? new SourceError("network", "no endpoint tried");
+}
+async function mergeSupplements(reading, source, requestInput, deps) {
+	const supplements = source.supplements?.(requestInput) ?? [];
+	if (supplements.length === 0) return reading;
+	const merged = {
+		...reading,
+		balances: [...reading.balances],
+		windows: [...reading.windows]
+	};
+	for (const supplement of supplements) {
+		ensureActive(deps.signal);
+		try {
+			const payload = await fetchPayload(supplement.request, deps);
+			ensureActive(deps.signal);
+			const extra = supplement.parse(payload, requestInput.mode, requestInput);
+			merged.balances.push(...extra.balances ?? []);
+			merged.windows.push(...extra.windows ?? []);
+			if (merged.currentMonthSpend === void 0 && extra.currentMonthSpend !== void 0) merged.currentMonthSpend = extra.currentMonthSpend;
+		} catch (error) {
+			ensureActive(deps.signal);
+		}
+	}
+	return merged;
 }
 function toSourceError(error) {
 	return error instanceof SourceError ? error : new SourceError("network", messageOf(error));

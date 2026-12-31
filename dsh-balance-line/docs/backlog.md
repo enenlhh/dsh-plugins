@@ -11,7 +11,7 @@
 | DeepSeek 账号登录余额 | 0.4.9 使用宿主账号服务；假登录覆盖充值/赠送、无登录、换号、签出、晚响应、非法金额、RPC及渲染 | 早期版本曾在 DSH 0.2.2-rc.3 核对过真实余额（验收归档未保留）。需在本包支持的 DSH `^0.4.0-rc.1` 上复测签出与换号后旧账户余额清除 |
 | Kimi Code / Moonshot | 0.4.6 曾对国内 Code 接口读取5h/7d；当前测试覆盖新旧响应与月额度 | 月额度、国际区域及 Moonshot 余额的真实账户对照 |
 | Sub2API | 固定源码研究和解析测试 | 指定版本实例的真实响应、金额单位与窗口对照 |
-| OpenRouter 账户余额 | 请求/解析测试覆盖 2026-12-31 实测的 `total_credits`/`total_usage` 形状、旧拼写兼容、负余额与非法载荷；装配链沿用通用来源流程的假 fetch 测试 | 在设置页“立即刷新”读取并与 OpenRouter Credits 页核对；可选后续：`GET /api/v1/key` 的 `free_model_daily_requests`（每日免费请求已用/上限）作为独立窗口展示，该接口带 `creator_user_id`/`workspace_id` 等身份字段，须在 Host 侧只提取计数、不进入 RPC |
+| OpenRouter 账户余额 | 请求/解析测试覆盖 2026-12-31 实测的 `total_credits`/`total_usage` 与 `free_model_daily_requests` 形状、旧拼写兼容、负余额、身份字段不进入读数、补充请求失败隔离与非法载荷；装配链沿用通用来源流程的假 fetch 测试 | 在设置页“立即刷新”读取并与 OpenRouter Credits 页核对；每日免费请求窗口已显示（0.1.1 起，`free-day`，已用/上限，UTC 次日 0 点重置）；真实账户下确认免费请求计数与 OpenRouter 页面一致 |
 | 凭据保存 | React交互覆盖保存、清除、只读、拒绝和pending；0.4.7/0.4.8曾验证平台凭据选择 | 真实DSH服务内完成保存→实际读取→清除，区分宿主优先级与环境遮蔽 |
 | OpenCode非零及异常状态 | 历史接口只观察过全0和ok，字段解析有测试 | 实际非零用量和非ok语义的证据 |
 | 视觉 | 当前设置页已在 Desktop 0.2.1-rc.5 实测明暗主题、860×1000 窄屏、原生模式下拉及离页草稿丢弃。另有 SSR 与交互测试，0.4.8 曾验证 input.dock 与 1017 标记共存 | 长名、中文设置页及 warn/critical 视觉；自有控件完整的键盘／焦点与 Tooltip 位置复验 |
@@ -19,7 +19,7 @@
 
 ## 持续集成与分发
 
-本包校验链 `npm run verify` 全程离线；monorepo 根 CI 统一检查各子包测试与预构建产物同步。本包已发布到 npm（`dsh-balance-line@0.1.0`）。
+本包校验链 `npm run verify` 全程离线；monorepo 根 CI 统一检查各子包测试与预构建产物同步。本包已发布到 npm（`dsh-balance-line@0.1.1`）。
 
 ## 暂缓
 

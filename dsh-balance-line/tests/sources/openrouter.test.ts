@@ -93,3 +93,50 @@ test('openrouter refuses payloads without a usable remainder instead of inventin
     )
   }
 })
+
+test('openrouter supplements the credits read with the daily free-request window', () => {
+  const input = { mode: 'api' as const, apiKey: 'sk-or-test', now: Date.UTC(2026, 11, 31, 23, 30) }
+  const [supplement] = openrouter.supplements?.(input) ?? []
+  assert.ok(supplement)
+  assert.equal(supplement.request.url, 'https://openrouter.ai/api/v1/key')
+  assert.equal(supplement.request.headers.authorization, 'Bearer sk-or-test')
+
+  const payload = {
+    data: {
+      creator_user_id: 'private-user',
+      workspace_id: 'private-workspace',
+      free_model_daily_requests: { used: '14', limit: 1000, remaining: 986 },
+    },
+  }
+  const partial = supplement.parse(payload, 'api', input)
+  assert.deepEqual(partial.windows, [{
+    id: 'free-day',
+    usedPercent: 1.4,
+    used: 14,
+    limit: 1000,
+    resetsAt: Date.UTC(2027, 0, 1),
+  }])
+  assert.equal(JSON.stringify(partial).includes('private-user'), false)
+  assert.equal(JSON.stringify(partial).includes('private-workspace'), false)
+})
+
+test('openrouter clamps the free-request percentage and rejects unusable payloads', () => {
+  const input = { mode: 'api' as const, apiKey: 'k', now: 0 }
+  const [supplement] = openrouter.supplements?.(input) ?? []
+  assert.ok(supplement)
+  const parse = supplement.parse
+  assert.equal(parse({ data: { free_model_daily_requests: { used: 1500, limit: 1000 } } }, 'api', input).windows?.[0]?.usedPercent, 100)
+  for (const payload of [
+    null,
+    {},
+    { data: {} },
+    { data: { free_model_daily_requests: { used: 1 } } },
+    { data: { free_model_daily_requests: { used: 1, limit: 0 } } },
+    { data: { free_model_daily_requests: { used: -1, limit: 10 } } },
+  ]) {
+    assert.throws(
+      () => parse(payload, 'api', input),
+      (error: unknown) => error instanceof SourceError && error.kind === 'parse',
+    )
+  }
+})

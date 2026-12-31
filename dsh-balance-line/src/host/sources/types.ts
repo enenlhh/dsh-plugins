@@ -42,6 +42,16 @@ export interface RequestInput {
 }
 
 /**
+ * A secondary request whose parsed fields are merged into the source's primary
+ * reading (for a provider that reports a balance and a companion quota on two
+ * endpoints). `parse` stays pure and may return only the fields it contributes.
+ */
+export interface UsageSupplement {
+  request: UsageRequest
+  parse(payload: unknown, mode: UsageMode, input?: RequestInput): Partial<UsageReading>
+}
+
+/**
  * A data source: how to ask for usage, and how to turn the answer into a reading.
  *
  * `request` and `parse` are deliberately separated: `parse` is pure so every
@@ -85,6 +95,12 @@ export interface UsageSource {
    * has explicitly chosen an endpoint.
    */
   fallbackRequests?(input: RequestInput): readonly UsageRequest[]
+  /**
+   * Additional requests fetched after the primary reading succeeds and merged
+   * into it. A failed or unparseable supplement is skipped so the primary
+   * reading still shows; an aborted read still stops immediately.
+   */
+  supplements?(input: RequestInput): readonly UsageSupplement[]
   /** Pure parser: raw JSON payload -> normalized reading. Throws `SourceError`. */
   parse(payload: unknown, mode: UsageMode, input?: RequestInput): UsageReading
 }

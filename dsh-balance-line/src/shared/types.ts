@@ -25,6 +25,10 @@ export interface QuotaWindow {
   id: string
   /** Used percentage, 0..100, rounded to one decimal. */
   usedPercent: number
+  /** Used count when the provider exposes raw request counts (e.g. OpenRouter daily free requests). */
+  used?: number
+  /** Total count for the window, paired with {@link used}. */
+  limit?: number
   /** Reset instant in epoch milliseconds; absent when the provider omits it. */
   resetsAt?: number
 }

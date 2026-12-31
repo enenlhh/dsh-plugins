@@ -56,6 +56,8 @@ const balanceSchema = z.object({
 const quotaWindowSchema = z.object({
   id: z.string(),
   usedPercent: z.number(),
+  used: z.number().optional(),
+  limit: z.number().optional(),
   resetsAt: z.number().optional(),
 })
 

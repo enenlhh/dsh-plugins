@@ -133,6 +133,7 @@ export const zh = {
   'window.30d': '30d',
   'window.month': '月总额度',
   'window.month-code': '编程月用量',
+  'window.free-day': '免费请求',
 } as const
 
 export type BalanceLineKey = keyof typeof zh
@@ -263,6 +264,7 @@ export const en: Record<BalanceLineKey, string> = {
   'window.30d': '30d',
   'window.month': 'Monthly total',
   'window.month-code': 'Monthly code',
+  'window.free-day': 'Free requests',
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {

@@ -9,7 +9,7 @@ Shows account **balances**, **coding-plan quota**, or explicitly enabled **OpenA
 - Recognized providers default to “Auto” and reuse existing DSH credentials; configuration is per provider, with model lists shown for reference only.
 - Balances, used percentages, reset countdowns and SVG progress rings; amber at `>=80%` and red at `>=95%` by default (thresholds configurable, ring can be hidden).
 - Volcengine account balance (`AvailableBalance` and cash split), with default refs, environment variables, or separate AK/SK ref overrides.
-- OpenRouter account credits balance (`total_credits − total_usage`, USD, a negative remainder is shown as-is); auto-detected from an `openrouter` route id or an `openrouter.ai` endpoint.
+- OpenRouter account credits balance (`total_credits − total_usage`, USD, a negative remainder is shown as-is) and daily free-model requests (used/limit, reset at 00:00 UTC); auto-detected from an `openrouter` route id or an `openrouter.ai` endpoint.
 - Opt-in OpenAI Admin mode for organization-level USD spend reported so far in the current UTC month (not a balance; never chosen by Auto).
 - Credential boundary: automatic discovery reads only the owner provider's declared credential at the same origin; built-in default ref names are never sent to custom origins, and signed sources use only their declared key pairs.
 - Request safety: every balance request rejects redirects and caps response bodies at 1 MiB; error details never echo response-body fragments, server messages or key fragments.
@@ -85,7 +85,7 @@ See the [changelog](./CHANGELOG.md) for version history and [troubleshooting](ht
 |---|---|---|---|
 | DeepSeek official API key | CNY/USD balance | — | `DEEPSEEK_API_KEY` |
 | DeepSeek account sign-in | CNY/USD recharge + bonus balance | — | Current Harness sign-in account |
-| OpenRouter | Account credits remaining (USD, may be negative) | — | `OPENROUTER_API_KEY` (reuses the DSH provider credential) |
+| OpenRouter | Account credits remaining (USD, may be negative); daily free-model requests used/limit (reset at 00:00 UTC) | — | `OPENROUTER_API_KEY` (reuses the DSH provider credential) |
 | Volcengine | Account balance (`AvailableBalance` / `CashBalance`), balance only | — | Console AK/SK: `VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY` (override via `apiKeyRef` / `secretKeyRef`) |
 | OpenAI official | Normal key has no balance endpoint; explicit Admin shows organization month-to-date USD spend (not a balance) | — | Dedicated manual `adminKeyRef`; Auto never reads a key |
 | z.ai / GLM | — | 5h / 7d used % | `ZAI_API_KEY` etc. |
@@ -130,7 +130,7 @@ The plugin sends only normalized readings, candidate ref names and credential st
 
 - **Account scope**: one target per `source+mode`, owned by the first matching provider; concurrent multi-account display for the same source is not supported.
 - **Endpoints**: non-loopback `http://` custom gateways send Bearer credentials over plaintext HTTP (acceptable only on trusted local networks; use HTTPS on public endpoints).
-- **Unverified live checks**: live Volcengine and OpenRouter balance verification against your own console, OpenAI Admin organization totals reconciliation, and certain monthly/regional account checks remain for users to confirm (see [backlog](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)).
+- **Unverified live checks**: live Volcengine balance verification against your own console, OpenAI Admin organization totals reconciliation, and certain monthly/regional account checks remain for users to confirm (see [backlog](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)).
 - No historical ledger, per-turn cost attribution, or click-to-open-settings on the status line.
 
 ## Development and verification

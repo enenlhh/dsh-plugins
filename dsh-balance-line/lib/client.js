@@ -1818,6 +1818,10 @@ window.__ModuleLoader__.load({
 					percent: formatPercent(window.usedPercent),
 					severity: severityOf(window.usedPercent, display)
 				};
+				if (window.used !== void 0 && window.limit !== void 0) {
+					segment.used = window.used;
+					segment.limit = window.limit;
+				}
 				if (window.resetsAt !== void 0 && window.resetsAt > now) segment.resetsAt = window.resetsAt;
 				if (display.progressBar) segment.progress = Math.min(100, Math.max(0, window.usedPercent));
 				segments.push(segment);
@@ -1920,7 +1924,7 @@ window.__ModuleLoader__.load({
 					parts.push({
 						kind: "window",
 						id: segment.windowId,
-						text: `${windowLabel(segment.windowId, t)} ${segment.percent}`,
+						text: segment.used !== void 0 && segment.limit !== void 0 ? `${windowLabel(segment.windowId, t)} ${segment.used}/${segment.limit}` : `${windowLabel(segment.windowId, t)} ${segment.percent}`,
 						percent: segment.percent,
 						severity: segment.severity,
 						...countdown === void 0 ? {} : { countdown },
@@ -2306,7 +2310,8 @@ window.__ModuleLoader__.load({
 			"window.7d": "7d",
 			"window.30d": "30d",
 			"window.month": "月总额度",
-			"window.month-code": "编程月用量"
+			"window.month-code": "编程月用量",
+			"window.free-day": "免费请求"
 		};
 		const en = {
 			nav: "Balance Line",
@@ -2425,7 +2430,8 @@ window.__ModuleLoader__.load({
 			"window.7d": "7d",
 			"window.30d": "30d",
 			"window.month": "Monthly total",
-			"window.month-code": "Monthly code"
+			"window.month-code": "Monthly code",
+			"window.free-day": "Free requests"
 		};
 		// src/client/remote.ts
 		/**

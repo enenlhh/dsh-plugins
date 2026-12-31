@@ -50,6 +50,19 @@ test('the parts of a quota line carry the label, percentages and countdown', () 
   assert.deepEqual(parts[2]?.tooltip, 'Source z.ai / GLM · Mode Coding plan')
 })
 
+test('a count window shows used/limit instead of a percentage', () => {
+  const parts = statusParts({
+    segments: [
+      { kind: 'label', text: 'OpenRouter' },
+      { kind: 'window', windowId: 'free-day', percent: '1.4%', used: 14, limit: 1000, severity: 'normal' },
+    ],
+    t,
+    now: NOW,
+  })
+
+  assert.equal(partsToText(parts), 'OpenRouter · Free requests 14/1000')
+})
+
 test('a stale balance line is flagged and says how old the value is', () => {
   const parts = statusParts({
     segments: [

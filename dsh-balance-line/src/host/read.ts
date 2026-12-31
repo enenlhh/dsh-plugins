@@ -1,7 +1,7 @@
 import type { UsageMode, UsageReading } from '../shared/types.ts'
 import type { ResolvedTargetCredential } from './refresh.ts'
 import { readOpenAICosts } from './sources/openai.ts'
-import type { SourceFailureKind, UsageRequest, UsageSource } from './sources/types.ts'
+import type { RequestInput, SourceFailureKind, UsageRequest, UsageSource } from './sources/types.ts'
 import { SourceError } from './sources/types.ts'
 import type { UsageTarget } from './targets.ts'
 
@@ -98,7 +98,8 @@ export async function readUsage(input: ReadInput, deps: ReaderDeps): Promise<Usa
     try {
       const payload = await fetchPayload(request, deps)
       ensureActive(deps.signal)
-      return input.source.parse(payload, input.mode, requestInput)
+      const reading = input.source.parse(payload, input.mode, requestInput)
+      return await mergeSupplements(reading, input.source, requestInput, deps)
     } catch (error) {
       ensureActive(deps.signal)
       const failure = toSourceError(error)
@@ -110,6 +111,38 @@ export async function readUsage(input: ReadInput, deps: ReaderDeps): Promise<Usa
   // Report the most actionable failure: an endpoint that answered (auth/parse/http)
   // says more than one that was simply unreachable.
   throw failures.find(failure => failure.kind !== 'network') ?? failures[0] ?? new SourceError('network', 'no endpoint tried')
+}
+
+async function mergeSupplements(
+  reading: UsageReading,
+  source: UsageSource,
+  requestInput: RequestInput,
+  deps: ReaderDeps,
+): Promise<UsageReading> {
+  const supplements = source.supplements?.(requestInput) ?? []
+  if (supplements.length === 0) return reading
+  const merged: UsageReading = {
+    ...reading,
+    balances: [...reading.balances],
+    windows: [...reading.windows],
+  }
+  for (const supplement of supplements) {
+    ensureActive(deps.signal)
+    try {
+      const payload = await fetchPayload(supplement.request, deps)
+      ensureActive(deps.signal)
+      const extra = supplement.parse(payload, requestInput.mode, requestInput)
+      merged.balances.push(...(extra.balances ?? []))
+      merged.windows.push(...(extra.windows ?? []))
+      if (merged.currentMonthSpend === undefined && extra.currentMonthSpend !== undefined) {
+        merged.currentMonthSpend = extra.currentMonthSpend
+      }
+    } catch (error) {
+      ensureActive(deps.signal)
+      // A supplement is secondary: keep the primary reading when it fails or is unusable.
+    }
+  }
+  return merged
 }
 
 function toSourceError(error: unknown): SourceError {

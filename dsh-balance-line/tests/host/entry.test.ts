@@ -550,15 +550,22 @@ test('getState auto-detects an OpenRouter route and reads credits off the origin
   const urls: string[] = []
   const fetch: FetchLike = async url => {
     urls.push(url)
-    const body = JSON.stringify({ data: { total_credits: 20, total_usage: 15.5 } })
+    const body = JSON.stringify(url.endsWith('/api/v1/key')
+      ? { data: { creator_user_id: 'private-user-id', workspace_id: 'private-workspace', free_model_daily_requests: { used: 14, limit: 1000, remaining: 986 } } }
+      : { data: { total_credits: 20, total_usage: 15.5 } })
     return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(body).buffer }
   }
 
   const service = createBalanceLine(host.ctx, deps(host, { fetch }))
   const state = await service.getState(false)
 
-  assert.deepEqual(urls, ['https://openrouter.ai/api/v1/credits'])
+  assert.deepEqual(urls, ['https://openrouter.ai/api/v1/credits', 'https://openrouter.ai/api/v1/key'])
   assert.deepEqual(state.snapshots['openrouter:api']?.balances, [{ amount: 4.5, currency: 'USD' }])
+  assert.deepEqual(state.snapshots['openrouter:api']?.windows, [
+    { id: 'free-day', usedPercent: 1.4, used: 14, limit: 1000, resetsAt: 86_400_000 },
+  ])
+  assert.equal(JSON.stringify(state).includes('private-user-id'), false)
+  assert.equal(JSON.stringify(state).includes('private-workspace'), false)
   assert.equal(state.sources.find(source => source.id === 'openrouter')?.unavailable, undefined)
   host.dispose()
 })

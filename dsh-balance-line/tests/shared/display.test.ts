@@ -180,6 +180,37 @@ test('describeStatus renders balance and quota modes with severity and reset tim
   ])
 })
 
+test('describeStatus carries raw used/limit counts for count windows', () => {
+  const segments = describeStatus({
+    sourceLabel: 'OpenRouter',
+    status: { kind: 'ready', key: 'openrouter:api', sourceId: 'openrouter', mode: 'api' },
+    snapshot: {
+      sourceId: 'openrouter',
+      mode: 'api',
+      balances: [{ amount: 4.96, currency: 'USD' }],
+      windows: [{ id: 'free-day', usedPercent: 1.4, used: 14, limit: 1000, resetsAt: 2_000 }],
+      fetchedAt: 1_000,
+    },
+    display: DEFAULT_CONFIG.display,
+    now: 1_000,
+  })
+
+  assert.deepEqual(segments, [
+    { kind: 'label', text: 'OpenRouter' },
+    { kind: 'balance', amount: '$4.96', currency: 'USD' },
+    {
+      kind: 'window',
+      windowId: 'free-day',
+      percent: '1.4%',
+      used: 14,
+      limit: 1000,
+      severity: 'normal',
+      resetsAt: 2_000,
+      progress: 1.4,
+    },
+  ])
+})
+
 test('describeStatus hides the progress ring when the user turned it off', () => {
   const on = describeStatus({
     sourceLabel: 'Kimi',

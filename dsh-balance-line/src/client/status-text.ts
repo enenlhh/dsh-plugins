@@ -154,7 +154,9 @@ export function statusParts(input: StatusPartsInput): StatusPart[] {
         parts.push({
           kind: 'window',
           id: segment.windowId,
-          text: `${windowLabel(segment.windowId, t)} ${segment.percent}`,
+          text: segment.used !== undefined && segment.limit !== undefined
+            ? `${windowLabel(segment.windowId, t)} ${segment.used}/${segment.limit}`
+            : `${windowLabel(segment.windowId, t)} ${segment.percent}`,
           percent: segment.percent,
           severity: segment.severity,
           ...(countdown === undefined ? {} : { countdown }),

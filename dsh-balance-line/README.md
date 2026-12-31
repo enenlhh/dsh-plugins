@@ -9,7 +9,7 @@
 - 已识别的供应商默认使用“自动”模式，复用 DSH 已有凭据；每个 provider 配置一次，模型列表仅作参考。
 - 显示余额、已用百分比、重置倒计时和 SVG 进度环；默认 `>=80%` 琥珀、`>=95%` 红，可调整阈值和隐藏进度环。
 - 火山引擎账户余额（`AvailableBalance` 及现金拆分），AK/SK 支持默认凭据名、环境变量或设置页单独凭据名覆盖。
-- OpenRouter 账户 credits 余额（`total_credits − total_usage`，USD，负余额如实显示），路由 id 含 `openrouter` 或端点为 `openrouter.ai` 时自动识别。
+- OpenRouter 账户 credits 余额（`total_credits − total_usage`，USD，负余额如实显示）与每日免费模型请求次数（已用/上限，UTC 次日 0 点重置）；路由 id 含 `openrouter` 或端点为 `openrouter.ai` 时自动识别。
 - 可显式启用 OpenAI Admin 模式，显示整个组织在当前 UTC 月已报告的 USD 消费（不是余额，自动模式不会选它）。
 - 凭据边界：自动发现只读取目标供应商在同一 origin 声明的凭据，内置默认凭据名不会发给自定义 origin；签名源固定使用其声明的密钥对。
 - 请求安全：所有余额请求拒绝重定向，响应体上限 1 MiB；错误详情不回显响应体片段、服务端 Message 或密钥片段。
@@ -85,7 +85,7 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 |---|---|---|---|
 | DeepSeek 官方 API Key | CNY/USD 余额 | — | `DEEPSEEK_API_KEY` |
 | DeepSeek 账号登录 | CNY/USD 充值与赠送余额 | — | Harness 当前登录账号 |
-| OpenRouter | 账户 credits 剩余（USD，可为负） | — | `OPENROUTER_API_KEY`（复用 DSH 供应商凭据） |
+| OpenRouter | 账户 credits 剩余（USD，可为负）；每日免费模型请求次数（已用/上限，重置于 UTC 次日 0 点） | — | `OPENROUTER_API_KEY`（复用 DSH 供应商凭据） |
 | 火山引擎（Volcengine） | 账户可用余额（`AvailableBalance` / `CashBalance`），仅余额 | — | 控制台 AK/SK：`VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY`（可用 `apiKeyRef` / `secretKeyRef` 覆盖） |
 | OpenAI 官方 | 普通密钥无余额接口；显式 Admin 模式显示组织本月 USD 消费（非余额） | — | 手动独立 `adminKeyRef`；自动不读取密钥 |
 | z.ai / 智谱 GLM | — | 5h / 7d 已用 % | `ZAI_API_KEY` 等 |
@@ -130,7 +130,7 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 
 - **账户范围**：每个 `source+mode` 只保留一个目标，由首个有效供应商拥有；不支持同时并列展示多个独立账号的同一来源。
 - **端点与凭据**：非 loopback 的自定义 `http://` 网关会以明文 HTTP 发送 Bearer 凭据（局域网自建 Sub2API 场景由用户自行评估；公网网关请使用 HTTPS）。
-- **未验收范围**：火山引擎与 OpenRouter 真实账户读数现场核对、OpenAI Admin 组织总额与官方账单对账，以及部分厂商月额度/多区域真实账户对照仍需用户在自有账号下确认（详见 [待办清单](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)）。
+- **未验收范围**：火山引擎真实账户读数现场核对、OpenAI Admin 组织总额与官方账单对账，以及部分厂商月额度/多区域真实账户对照仍需用户在自有账号下确认（详见 [待办清单](https://github.com/enenlhh/dsh-plugins/blob/main/dsh-balance-line/docs/backlog.md)）。
 - 不做历史账本、回合成本归因或点击状态行跳转设置。
 
 ## 开发与验证

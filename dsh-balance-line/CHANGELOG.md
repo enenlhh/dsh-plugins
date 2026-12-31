@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
+### 新增
+- OpenRouter 状态行在美元余额之外显示**每日免费模型请求次数**（已用/上限，如 `免费请求 14/1000`，重置倒计时指向 UTC 次日 0 点；窗口 id `free-day`）。数据取自 `GET /api/v1/key` 的 `free_model_daily_requests`，经 Host 只提取计数，响应中的身份字段不进入读数或 RPC。
+- 来源契约新增 `supplements`：主读数成功后追加补充请求并合并；补充请求失败或无法解析时保留主读数。
+
+### 修复
+- `dsh-balance-line` 在 npm 页面上的 README 旧文案（“尚未发布到 npm”）随本版本更新为 npm 安装方式。
+
 ## [0.1.0] - 2026-12-31
 
 首次发布。
@@ -27,3 +36,4 @@
 
 [Unreleased]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
 [0.1.0]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
+[0.1.1]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line

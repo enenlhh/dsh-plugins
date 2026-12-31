@@ -65,6 +65,8 @@ export type StatusSegment =
       kind: 'window'
       windowId: string
       percent: string
+      used?: number
+      limit?: number
       severity: Severity
       resetsAt?: number
       /**
@@ -213,6 +215,10 @@ export function describeStatus(input: StatusInput): StatusSegment[] {
       windowId: window.id,
       percent: formatPercent(window.usedPercent),
       severity: severityOf(window.usedPercent, display),
+    }
+    if (window.used !== undefined && window.limit !== undefined) {
+      segment.used = window.used
+      segment.limit = window.limit
     }
     // A reset instant already in the past means the window rolled over and the
     // provider will report fresh numbers on the next poll — showing "0s" is noise.
