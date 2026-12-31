@@ -19,7 +19,17 @@ Shows account **balances**, **coding-plan quota**, or explicitly enabled **OpenA
 
 ## Installation
 
-Requires **DSH `^0.4.0-rc.1`** (`engines.dsh`). Prebuilt bundles are committed to the repository, so installing from GitHub does not run a local build. This package is **not yet published to npm**; until then, install it from GitHub or a local clone as shown below.
+Requires **DSH `^0.4.0-rc.1`** (`engines.dsh`). Prebuilt bundles ship with the package, so no local build is needed. This package is published on npm — installing from npm is recommended; the GitHub monorepo subdirectory or a local clone also work as shown below.
+
+### Install from npm
+
+Web profile:
+
+```bash
+dsh plugin --profile web add dsh-balance-line
+```
+
+Desktop (application-owned) profile: in the app, open **Plugins → Add plugin**, enter `dsh-balance-line`, then install and enable; fully quit the app (`Cmd+Q`) and reopen it afterwards.
 
 ### Install from the GitHub monorepo subdirectory (Web profile)
 

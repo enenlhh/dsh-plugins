@@ -19,7 +19,17 @@
 
 ## 安装
 
-要求 **DSH `^0.4.0-rc.1`**（`package.json` 的 `engines.dsh` 声明）。预构建产物已提交在仓库内，安装时无需在本地执行构建。本包尚未发布到 npm，发布前请按以下方式从 GitHub 或本地目录安装。
+要求 **DSH `^0.4.0-rc.1`**（`package.json` 的 `engines.dsh` 声明）。预构建产物已随包提供，安装时无需在本地执行构建。本包已发布到 npm，推荐从 npm 安装；也可以从 GitHub monorepo 子目录或本地克隆安装。
+
+### 从 npm 安装
+
+Web profile：
+
+```bash
+dsh plugin --profile web add dsh-balance-line
+```
+
+Desktop（桌面应用）profile：在应用内打开 **插件 → 添加插件（Add plugin）**，输入 `dsh-balance-line` 并按提示安装、启用；安装后完全退出应用（`Cmd+Q`）再重开。
 
 ### 从 GitHub monorepo 子目录安装（Web profile）
 

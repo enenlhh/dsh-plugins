@@ -19,7 +19,7 @@
 
 ## 持续集成与分发
 
-本包校验链 `npm run verify` 全程离线；monorepo 根 CI 统一检查各子包测试与预构建产物同步。本包尚未发布到 npm；发布需要包所有者先 `npm login` 并配置发布权限。
+本包校验链 `npm run verify` 全程离线；monorepo 根 CI 统一检查各子包测试与预构建产物同步。本包已发布到 npm（`dsh-balance-line@0.1.0`）。
 
 ## 暂缓
 
