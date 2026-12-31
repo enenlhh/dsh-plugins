@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Balance Line",
+    "description": "Shows provider balances or coding-plan quota above the composer: DeepSeek, z.ai/GLM, Kimi/Moonshot, OpenCode Zen Go, Sub2API, OpenAI (admin spend), Volcengine and OpenRouter."
+  }
+}

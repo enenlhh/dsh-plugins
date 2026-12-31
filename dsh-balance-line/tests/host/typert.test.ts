@@ -1,0 +1,185 @@
+import { readFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { platformRequire } from '../support/browser-face.mjs'
+
+import {
+  credentialReportSchema,
+  TYPERT,
+  TYPERT_NAMESPACE,
+  TYPERT_PACKAGE,
+  TYPERT_SERVICE,
+  balanceLineViewSchema,
+} from '../../src/host/typert.ts'
+
+const { validateTypertManifest } = await import(pathToFileURL(platformRequire.resolve('@deepseek-ai/dsh-typert-loader')).href)
+
+const RESERVED_METHODS = new Set(['ctx', 'empty', 'invokeRemote', 'methods', 'name', 'namespace'])
+
+/** Mirrors the loader's `requireStrictCodec` check so a manifest change cannot silently drift. */
+function assertStrictCodec(codec: unknown, label: string): void {
+  const candidate = codec as { mode?: unknown; typeSymbol?: unknown; schema?: { parse?: unknown; _zod?: unknown } }
+  assert.equal(candidate.mode, 'strict', `${label} must be a strict codec`)
+  assert.equal(typeof candidate.typeSymbol, 'string', `${label} must carry a typeSymbol`)
+  assert.ok((candidate.typeSymbol as string).length > 0, `${label} typeSymbol must not be empty`)
+  assert.ok('_zod' in (candidate.schema ?? {}), `${label} schema must be a zod v4 schema`)
+  assert.equal(typeof candidate.schema?.parse, 'function', `${label} schema must expose parse`)
+}
+
+test('the platform validator accepts the manifest as-is', () => {
+  // The real validator, not a copy of its rules: this is what the loader runs at
+  // boot, so a manifest change that would break plugin load fails here first.
+  assert.doesNotThrow(() => validateTypertManifest(TYPERT_PACKAGE, TYPERT))
+})
+
+test('the host manifest declares the package, face and empty model the loader requires', () => {
+  assert.equal(TYPERT.package, TYPERT_PACKAGE)
+  assert.equal(TYPERT.face, 'host')
+  assert.deepEqual(TYPERT.schemas, [])
+  assert.deepEqual(TYPERT.model, { services: [], events: [], objects: [] })
+  assert.equal(TYPERT.package, 'dsh-balance-line')
+})
+
+test('package.json exposes the manifest where the typert loader looks for it', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    name?: string
+    exports?: Record<string, unknown>
+    dependencies?: Record<string, string>
+  }
+
+  assert.equal(manifest.name, TYPERT.package, 'TYPERT.package must equal the npm name')
+  assert.ok(manifest.exports?.['./typert'] !== undefined, 'package.json must export ./typert')
+  assert.match(manifest.dependencies?.zod ?? '', /^4\.\d+\.\d+$/, 'the host codecs require a pinned zod v4 dependency')
+})
+
+test('every invocation is well formed and uses strict codecs', () => {
+  assert.ok(TYPERT.invocations.length >= 2)
+
+  for (const invocation of TYPERT.invocations) {
+    assert.equal(invocation.id, `${TYPERT.package}#${TYPERT_NAMESPACE}/${invocation.method}`)
+    assert.equal(invocation.service, TYPERT_SERVICE)
+    assert.equal(invocation.namespace, TYPERT_NAMESPACE)
+    assert.equal(invocation.invocation.kind, 'direct')
+    assert.ok(!RESERVED_METHODS.has(invocation.method), `${invocation.method} is a reserved method name`)
+
+    for (const parameter of invocation.parameters) {
+      assert.equal(parameter.source, 'json')
+      assert.equal(parameter.name, parameter.wire)
+      assertStrictCodec(parameter.codec, `${invocation.method}.${parameter.name}`)
+    }
+    assertStrictCodec(invocation.result, `${invocation.method} result`)
+  }
+})
+
+test('getState takes one omittable boolean so the client can poll without forcing', () => {
+  const getState = TYPERT.invocations.find(invocation => invocation.method === 'getState')
+
+  assert.ok(getState !== undefined)
+  assert.equal(getState.parameters.length, 1)
+  const parameter = getState.parameters[0]
+  assert.equal(parameter?.name, 'force')
+  assert.equal(parameter?.acceptsUndefined, true)
+  assert.equal(parameter?.codec.schema.parse(undefined), undefined)
+  assert.equal(parameter?.codec.schema.parse(true), true)
+})
+
+test('describeCredentials takes no arguments', () => {
+  const describe = TYPERT.invocations.find(invocation => invocation.method === 'describeCredentials')
+
+  assert.ok(describe !== undefined)
+  assert.deepEqual(describe.parameters, [])
+})
+
+test('the declared result schemas accept the real payload shapes', () => {
+  const view = {
+    sources: [
+      {
+        id: 'deepseek',
+        displayName: 'DeepSeek',
+        modes: ['api'],
+        requiresBaseUrl: false,
+        defaultBaseUrl: { api: 'https://api.deepseek.com' },
+        credentialRefs: { api: ['DEEPSEEK_API_KEY'] },
+      },
+    ],
+    snapshots: {
+      'deepseek:api': {
+        sourceId: 'deepseek',
+        mode: 'api',
+        balances: [{ amount: 66.28, currency: 'CNY' }],
+        windows: [{ id: '5h', usedPercent: 42, resetsAt: 1_758_384_000_000 }],
+        fetchedAt: 1_758_380_000_000,
+        stale: true,
+        error: { kind: 'network', detail: 'offline' },
+      },
+    },
+    checkedAt: 1_758_380_000_000,
+  }
+
+  assert.deepEqual(balanceLineViewSchema.parse(view), view)
+
+  const report = {
+    credentials: {
+      'deepseek:api': {
+        candidates: [{ ref: 'DEEPSEEK_API_KEY', configured: true, source: 'env' }],
+        configured: true,
+        ref: 'DEEPSEEK_API_KEY',
+        source: 'env',
+      },
+      'zai:coding-plan': { candidates: [{ ref: 'ZAI_API_KEY', configured: false }], configured: false },
+    },
+  }
+
+  assert.deepEqual(credentialReportSchema.parse(report), report)
+})
+
+test('the result schema rejects a malformed snapshot', () => {
+  assert.throws(() => balanceLineViewSchema.parse({ sources: [], snapshots: { a: { sourceId: 1 } }, checkedAt: 0 }))
+})
+
+test('result codecs encode/decode through zod without stripping schema fields, and round-trip real describeCredentials()', async () => {
+  const { BalanceLineService } = await import('../../src/host/service.ts')
+  const { describeCredentials } = await import('../../src/host/credentials.ts')
+  const { volcengine } = await import('../../src/host/sources/volcengine.ts')
+  const { deepseek } = await import('../../src/host/sources/deepseek.ts')
+
+  const lookup = {
+    resolve: async () => undefined,
+    describe: async (ref: string) => ({ configured: ref === 'VOLC_ACCESS_KEY' || ref === 'DEEPSEEK_API_KEY', source: 'store', writable: true }),
+  }
+  const targets = [
+    { key: 'volcengine:api', sourceId: 'volcengine', mode: 'api' as const },
+    { key: 'deepseek:api', sourceId: 'deepseek', mode: 'api' as const },
+  ]
+  const service = new BalanceLineService({
+    store: { refresh: async () => { throw new Error('unused'); }, snapshots: () => ({}) },
+    targets: () => targets,
+    catalog: () => [],
+    now: () => 1,
+    describe: target => target.sourceId === 'volcengine'
+      ? describeCredentials(volcengine, 'api', {}, lookup)
+      : describeCredentials(deepseek, 'api', {}, lookup),
+  })
+
+  const report = await service.describeCredentials()
+  assert.deepEqual(report.credentials['volcengine:api']?.secretMissing, true)
+  assert.deepEqual(report.credentials['volcengine:api']?.configured, false, 'AK configured without SK must not be configured=true')
+  assert.deepEqual(report.credentials['deepseek:api']?.configured, true)
+  assert.deepEqual(report.credentials['volcengine:api']?.secretCandidates?.map(c => c.ref), ['VOLC_SECRET_KEY'])
+
+  const parsed = credentialReportSchema.parse(report)
+  assert.deepEqual(parsed, report, 'credentialReportSchema must not strip secretCandidates or secretMissing')
+  assert.ok(parsed.credentials['volcengine:api']?.secretCandidates !== undefined)
+  assert.equal(parsed.credentials['volcengine:api']?.secretMissing, true)
+
+  const invoke = TYPERT.invocations.find(item => item.method === 'describeCredentials')
+  assert.ok(invoke)
+  assert.equal(invoke.result.mode, 'strict')
+  const encoded = invoke.result.encode(report)
+  assert.deepEqual(encoded, report, 'host encode validates and preserves fields')
+  assert.deepEqual(invoke.result.decode(encoded), report)
+  // Pure JSON value on wire: JSON round-trip is identical to encoded value.
+  assert.deepEqual(JSON.parse(JSON.stringify(encoded)), encoded)
+})

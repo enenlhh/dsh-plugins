@@ -1,0 +1,16 @@
+# Mount layer contributed by this plugin.
+#
+# `dsh plugin add` appends this package to the profile's `dsh.profile.bundles`,
+# which applies this patch on boot. The Client module owns every behavior; the
+# Host row exists so the bundle has a mounted entry and a settings namespace.
+#
+# The row id **is the settings namespace** (`configForms.get(id)` on the
+# client), so it has to keep matching `SETTINGS_NS` in `src/client/settings-scope.ts`.
+# `config: {}` gives every install a section to resolve: without it the entry has
+# no config at all and the settings projection answers `undefined`. A user's own
+# `- id: lite-notify, config: { … }` row replaces this whole value, because
+# the profile patch layer applies after every bundle layer.
+- insert:
+    - id: lite-notify
+      name: dsh-lite-notify
+      config: {}
