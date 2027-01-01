@@ -48,7 +48,17 @@ export class BalanceLineService {
    */
   async getState(force?: boolean): Promise<BalanceLineView> {
     const options = force === true ? { force: true } : { onlyIfMissing: true }
-    await Promise.allSettled(this.deps.targets().map(target => this.deps.store.refresh(target.key, options)))
+    // Config or credential edits during an outstanding read may introduce new
+    // instance keys. Initialize those added keys (bounded rounds), without
+    // re-forcing targets that already had their turn.
+    const seen = new Set<string>()
+    for (let round = 0; round < 4; round += 1) {
+      const pending = this.deps.targets().filter(target => !seen.has(target.key))
+      if (pending.length === 0) break
+      for (const target of pending) seen.add(target.key)
+      const roundOptions = round === 0 ? options : { ...options, force: false, onlyIfMissing: true }
+      await Promise.allSettled(pending.map(target => this.deps.store.refresh(target.key, roundOptions)))
+    }
 
     const keyEnvs = this.deps.keyEnvs?.()
     return {

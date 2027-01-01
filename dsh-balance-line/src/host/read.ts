@@ -11,6 +11,7 @@ export interface HttpResponseLike {
   ok: boolean
   status: number
   headers?: { get(name: string): string | null }
+  body?: ReadableStream<Uint8Array> | null
   arrayBuffer(): Promise<ArrayBuffer>
   json?(): Promise<unknown>
 }
@@ -163,6 +164,45 @@ function ensureActive(signal: AbortSignal | undefined): void {
   if (signal?.aborted === true) throw new SourceError('network', 'request aborted')
 }
 
+/** Consume fetch's decoded bytes incrementally, including chunked and compressed responses. */
+async function readBody(response: HttpResponseLike, signal?: AbortSignal): Promise<string> {
+  const decoder = new TextDecoder()
+  const tooLarge = () => new SourceError('parse', 'Response body too large')
+  const length = response.headers?.get('content-length')
+  if (length != null && /^\d+$/.test(length.trim()) && Number(length) > MAX_RESPONSE_BYTES) {
+    void response.body?.cancel().catch(() => {})
+    throw tooLarge()
+  }
+  // Legacy test transports expose only an already buffered body.
+  if (response.body == null) {
+    const bytes = await response.arrayBuffer()
+    if (bytes.byteLength > MAX_RESPONSE_BYTES) throw tooLarge()
+    return decoder.decode(bytes)
+  }
+
+  const reader = response.body.getReader()
+  const cancel = (): void => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', cancel, { once: true })
+  let total = 0
+  let text = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      ensureActive(signal)
+      if (done) return text + decoder.decode()
+      total += value.byteLength
+      if (total > MAX_RESPONSE_BYTES) {
+        cancel()
+        throw tooLarge()
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    reader.releaseLock()
+  }
+}
+
 async function fetchPayload(request: UsageRequest, deps: ReaderDeps): Promise<unknown> {
   ensureActive(deps.signal)
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
@@ -199,28 +239,22 @@ async function fetchPayload(request: UsageRequest, deps: ReaderDeps): Promise<un
     ensureActive(deps.signal)
     ensureActive(signal)
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
       throw new SourceError(failureKindForStatus(response.status), `HTTP ${response.status}`)
     }
 
-    const contentLength = response.headers?.get('content-length')
-    if (contentLength != null && /^\d+$/.test(contentLength.trim()) && Number(contentLength.trim()) > MAX_RESPONSE_BYTES) {
-      throw new SourceError('parse', 'Response body too large')
-    }
-
-    let bytes: ArrayBuffer
+    let text: string
     try {
-      bytes = await response.arrayBuffer()
+      text = await readBody(response, signal)
     } catch (error) {
       ensureActive(deps.signal)
       ensureActive(signal)
-      throw new SourceError('network', messageOf(error))
+      throw toSourceError(error)
     }
     ensureActive(deps.signal)
     ensureActive(signal)
-    if (bytes.byteLength > MAX_RESPONSE_BYTES) throw new SourceError('parse', 'Response body too large')
-
     try {
-      return JSON.parse(new TextDecoder().decode(bytes)) as unknown
+      return JSON.parse(text) as unknown
     } catch {
       // V8 JSON parse errors quote ~10 characters of the response body; never
       // surface that message because those characters may be key material.

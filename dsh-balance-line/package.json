@@ -1,6 +1,6 @@
 {
   "name": "dsh-balance-line",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "packageManager": "npm@11.17.0",
   "type": "module",
   "description": "Shows provider balances, API-key quotas or coding-plan quota above the composer: DeepSeek, z.ai/GLM, Kimi/Moonshot, OpenCode Zen Go, Sub2API, New API, OpenAI (admin spend), Volcengine, OpenRouter, SiliconFlow, MiniMax, StepFun and Xiaomi MiMo.",

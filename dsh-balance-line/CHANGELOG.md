@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2027-01-01
+
+### 修复
+
+- 在合并查询前统一核对供应商地址和凭据来源。供应商缺少地址时仅通过内置默认地址判断同源。另填的自定义地址需要同源凭据或显式绑定。原生 DeepSeek 与其他路由使用不同凭据时分别显示各自余额。
+- New API 的继承地址和手填地址保留相同的站点子路径。火山方舟按 AK/SK 引用和套餐种类合并请求，Agent Plan 仅跳过配额数值明确不大于 0 的档位（空/null 容量不影响有效百分比）。
+- 原生 DeepSeek（`llm-deepseek`）自定义 `baseURL` 纳入与客户端共享的端点提示并参与同源核对，代理专用 `apiKeyEnv` 只发往其声明的接口地址；供应商未填 `baseURL` 时按已解析模式的默认 origin 判断同源，显式修改模式不会误拒其 `apiKeyEnv` 并退回默认凭据。
+- 按流累计响应字节数，超过 1 MiB 时取消读取，即使响应没有提供长度。
+
 ## [0.1.3] - 2026-12-31
 
 ### 新增
@@ -73,3 +82,4 @@
 [0.1.1]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
 [0.1.2]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
 [0.1.3]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line
+[0.1.4]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-balance-line

@@ -160,6 +160,59 @@ test('readUsage rejects oversized bodies by Content-Length before reading and by
   )
 })
 
+test('readUsage cancels oversized streams on the first excess byte, including absent or understated lengths', async () => {
+  for (const length of [undefined, '128', String(MAX_RESPONSE_BYTES + 1)]) {
+    let pulls = 0
+    let cancelled = false
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++
+        if (pulls === 1) controller.enqueue(new Uint8Array(MAX_RESPONSE_BYTES))
+        else if (pulls === 2) controller.enqueue(new Uint8Array(1))
+        else controller.close()
+      },
+      cancel() { cancelled = true },
+    }, { highWaterMark: 0 })
+    const response = new Response(body, { headers: length === undefined ? {} : { 'content-length': length } })
+    await assert.rejects(readUsage({ source: deepseek, mode: 'api', apiKey: 'mock' }, { fetch: async () => response }),
+      (error: unknown) => error instanceof SourceError && error.kind === 'parse' && error.message === 'Response body too large')
+    assert.equal(pulls, Number(length) > MAX_RESPONSE_BYTES ? 0 : 2)
+    assert.equal(cancelled, true)
+    assert.equal(body.locked, false)
+  }
+})
+
+test('cancellation interrupts a pending body read and releases its stream lock', async () => {
+  const owner = new AbortController()
+  let cancelled = false
+  let ready!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  const body = new ReadableStream<Uint8Array>({
+    pull() { ready() },
+    cancel() { cancelled = true },
+  }, { highWaterMark: 0 })
+  const reading = readUsage({ source: deepseek, mode: 'api', apiKey: 'mock' }, {
+    fetch: async () => new Response(body), signal: owner.signal,
+  })
+  await started
+  owner.abort()
+  await assert.rejects(reading, (error: unknown) => error instanceof SourceError && error.kind === 'network')
+  assert.equal(cancelled, true)
+  assert.equal(body.locked, false)
+})
+
+test('a stream exactly at the limit can split a UTF-8 character between chunks', async () => {
+  const payload = new Uint8Array(MAX_RESPONSE_BYTES).fill(32)
+  payload.set(new TextEncoder().encode(JSON.stringify({ tag: '汉', ...BALANCE_BODY })))
+  const stream = new ReadableStream<Uint8Array>({ start(controller) {
+    controller.enqueue(payload.subarray(0, 9))
+    controller.enqueue(payload.subarray(9))
+    controller.close()
+  } })
+  const reading = await readUsage({ source: deepseek, mode: 'api', apiKey: 'mock' }, { fetch: async () => new Response(stream) })
+  assert.equal(reading.balances[0]?.amount, 66.28)
+})
+
 test('readUsage reports interrupted body reads as network failures after the headers succeed', async () => {
   for (const bodyError of [
     new DOMException('The operation was aborted', 'AbortError'),

@@ -97,6 +97,31 @@ test('volcengine coding-plan auto-detects from plan path, signs POST with AK/SK 
   assert.deepEqual(state.snapshots[key]?.windows.map(w => [w.id, w.usedPercent]), [['5h', 15], ['7d', 25], ['30d', 35]])
 })
 
+test('two Ark routes sharing one signing pair and plan perform one request', async () => {
+  const actions: string[] = []
+  const baseURL = 'https://ark.cn-beijing.volces.com/api/coding/v3'
+  const service = makeHost({
+    piProfiles: { first: { baseURL, apiKeyEnv: 'ONE' }, second: { baseURL, apiKeyEnv: 'TWO' } },
+    credentials: { VOLC_ACCESS_KEY: 'mock-ak', VOLC_SECRET_KEY: 'mock-sk' },
+    providers: ['first', 'second'],
+    fetchImpl: async url => {
+      actions.push(new URL(url).searchParams.get('Action')!)
+      return jsonResponse(CODING_BODY)
+    },
+  })
+  assert.equal(Object.keys((await service.getState(true)).snapshots).length, 1)
+  assert.deepEqual(actions, ['GetCodingPlanUsage'])
+})
+
+test('Agent Plan validates a reported capacity before accepting percentages', () => {
+  const reading = volcengine.parse({ Result: {
+    AFPFiveHour: { Quota: 10, Used: 0, Percent: 0 },
+    AFPWeekly: { Quota: 0, Used: 0, Percent: 0 },
+    AFPMonthly: { Total: 0, Percent: 55 },
+  } }, 'coding-plan', { mode: 'coding-plan', apiKey: 'mock', variant: 'agent' })
+  assert.deepEqual(reading.windows, [{ id: '5h', usedPercent: 0 }])
+})
+
 test('Coding Plan and Agent Plan coexist as separate targets without cross-reading each other', async () => {
   const actions: string[] = []
   const service = makeHost({

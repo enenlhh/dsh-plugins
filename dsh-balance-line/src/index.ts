@@ -1,10 +1,10 @@
 import { describeAccount, readAccountBalance, resolveAccountCredential, type DeepSeekAccountLike } from './host/deepseek-account.ts'
 import { DEFAULT_CONFIG, type BalanceLineConfig } from './shared/config.ts'
-import { officialOriginsFor, originOf } from './shared/providers.ts'
+import { endpointHintOf, officialOriginsFor, originOf } from './shared/providers.ts'
 import { toSourceCatalog } from './host/catalog.ts'
 import { withCredentialFallback, type FallbackDeps } from './host/credential-fallback.ts'
 import { describeCredentials, resolveApiKey, resolveSecret, type CredentialLookup } from './host/credentials.ts'
-import { providerCredentialRefs, providerEndpointHints, providerKeyEnvs } from './host/provider-refs.ts'
+import { providerEndpointHints, providerKeyEnvs } from './host/provider-refs.ts'
 import { createTargetReader, type FetchLike } from './host/read.ts'
 import { BalanceLineStore } from './host/refresh.ts'
 import { BalanceLineService, BALANCE_LINE_RPC_NAMESPACE, BALANCE_LINE_SERVICE } from './host/service.ts'
@@ -233,25 +233,16 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
       // The LLM runtime may not be ready on the first ticks; the next one retries.
     }
     const piAiSettings = readNamespace(ctx, 'llm-pi-ai')
-    return { ids, hints: providerEndpointHints(piAiSettings), keyEnvs: providerKeyEnvs(piAiSettings) }
+    const deepseekSettings = readNamespace(ctx, 'llm-deepseek') ?? readNamespace(ctx, 'llm-deepseek-api-key')
+    return { ids, hints: providerEndpointHints(piAiSettings, deepseekSettings), keyEnvs: providerKeyEnvs(piAiSettings, deepseekSettings, config) }
   }
 
   const targets = (): UsageTarget[] => {
     const { ids, hints, keyEnvs } = providerFacts()
-    return resolveTargets(config, { providers: ids, endpointHints: hints, keyEnvs }).map(target => ({
-      ...target,
-      preferredRefs: providerCredentialRefs({
-        sourceId: target.sourceId,
-        provider: target.provider,
-        // Compare the provider's declared origin against the ACTUAL request origin
-        // (for fixedBaseUrl sources `target.baseUrl` is omitted, so pass the source default).
-        baseUrl: target.baseUrl ?? findSource(target.sourceId)?.defaultBaseUrl(target.mode),
-        mode: target.mode,
-        config,
-        deepseekSettings: readNamespace(ctx, 'llm-deepseek') ?? readNamespace(ctx, 'llm-deepseek-api-key'),
-        piAiSettings: readNamespace(ctx, 'llm-pi-ai'),
-      }),
-    }))
+    return resolveTargets(config, { providers: ids, endpointHints: hints, keyEnvs }).map(target => {
+      const ref = target.provider === undefined ? undefined : keyEnvs[target.provider]
+      return { ...target, preferredRefs: ref === undefined ? [] : [ref] }
+    })
   }
   const optionsFor = (target: UsageTarget) => {
     const overrideRef = target.apiKeyRef
@@ -324,15 +315,8 @@ export function createBalanceLine(ctx: PluginContextLike, deps: BalanceLineDeps 
     catalog: () => catalog,
     endpointHints: () => Object.fromEntries(
       Object.entries(providerFacts().hints).flatMap(([provider, endpoint]) => {
-        // Scheme + host + pathname only: drops userinfo, query and fragment while
-        // letting Client resolve path-scoped plans (e.g. Volcengine /api/coding) like Host.
-        try {
-          const url = new URL(endpoint)
-          if (url.protocol !== 'https:' && url.protocol !== 'http:') return []
-          return [[provider, `${url.origin}${url.pathname}`]]
-        } catch {
-          return []
-        }
+        const hint = endpointHintOf(endpoint)
+        return hint === undefined ? [] : [[provider, hint]]
       }),
     ),
     keyEnvs: () => providerFacts().keyEnvs,

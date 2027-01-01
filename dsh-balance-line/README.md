@@ -87,7 +87,7 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 | DeepSeek 官方 API Key | CNY/USD 余额 | — | `DEEPSEEK_API_KEY` |
 | DeepSeek 账号登录 | CNY/USD 充值与赠送余额 | — | Harness 当前登录账号 |
 | OpenRouter | 账户 credits 剩余（USD，可为负）；每日免费模型请求次数（已用/上限，重置于 UTC 次日 0 点） | — | `OPENROUTER_API_KEY`（复用 DSH 供应商凭据） |
-| 火山引擎（Volcengine） | 账户可用余额（`AvailableBalance` / `CashBalance`），仅余额 | — | 控制台 AK/SK：`VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY`（可用 `apiKeyRef` / `secretKeyRef` 覆盖） |
+| 火山引擎（Volcengine） | 账户可用余额（`AvailableBalance` / `CashBalance`） | Coding Plan 与 Agent Plan 的 5 小时、周、月窗口 | 控制台 AK/SK：`VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY`（可用 `apiKeyRef` / `secretKeyRef` 覆盖） |
 | OpenAI 官方 | 普通密钥无余额接口；显式 Admin 模式显示组织本月 USD 消费（非余额） | — | 手动独立 `adminKeyRef`；自动不读取密钥 |
 | z.ai / 智谱 GLM | 可用余额（`api` 模式，`availableBalance`） | 5h / 7d 已用 %（默认自动模式） | `ZAI_API_KEY` 等 |
 | Kimi / Moonshot | 人民币余额 | Kimi Code 订阅窗口 | `MOONSHOT_API_KEY` / `KIMI_CODING_API_KEY` |
@@ -110,11 +110,12 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
 **New API 两种模式的口径区别**：
 - 在 New API 控制台里，一把 `sk-` 推理 Key 可以有单独的额度上限，也可以设为「无限额度」共用账户钱包。选「API Key 额度」（`api`）时用这把推理 Key 查到的只是**这把 Key 自己的额度**：有上限显示剩余美元额度，无上限时显示「已用 $X」（并附说明），不会把账户余额当成它的余额。
 - 选「账户余额（访问令牌）」（`admin`）时，需要到 New API 站点后台「个人设置 → 系统访问令牌」生成访问令牌，并查到你的**数字用户 ID**（纯数字，不是用户名）：在高级区填 `adminKeyRef`（建议如 `MY_RELAY_TOKEN`）和「用户 ID」，保存设置后把访问令牌粘贴进凭据框保存。查询前会先读站点公开的 `/api/status` 获取该站的额度单位与人民币换算率，避免把人民币站余额错标成美元。
+- 继承供应商地址和手填地址时都保留站点子路径。例如 `https://gateway.example/team/v1` 对应的站点为 `https://gateway.example/team`。
 - New API 不会被自动套到任意未知中转网关；请在供应商行「高级 → 数据源」手动选择 `New API`（或让路由 id 含 `newapi`）。
 
 **MiniMax 套餐与按量**：`coding-plan` 模式要求套餐 Key（`sk-cp-`），遇到按量付费 Key（`sk-api-` 开头）会直接提示改用管理密钥模式而不发请求（因为按量 Key 查套餐接口会返回假的「剩余 100%」）。按量余额需要 MiniMax 控制台单独创建的 Admin Key，选择「按量余额（Admin Key）」并填独立 `adminKeyRef`；该 Admin Key 只会发往 MiniMax 官方域名（`api.minimax.cn` 或 `api.minimax.io`），绝不会发往第三方中转地址。
 
-**凭据归属与自定义 origin 安全边界**：自动发现凭据只读取目标 owner 在同一 origin 声明的 `apiKeyEnv`，不聚合同来源其他 provider 的密钥。供应商被改到自定义 origin（非官方默认 origin 及镜像 origin）时，只有用户显式填写的 `apiKeyRef`（或该 provider 自身声明且 origin 匹配的凭据名）会被使用；内置默认环境变量名（如 `DEEPSEEK_API_KEY`）不会发给自定义 origin。AK/SK 等签名源固定使用其声明的密钥对，不会把供应商推理 Key（如 `VOLCES_API_KEY`）当作 AK。
+**凭据归属。** 余额栏会先核对供应商声明的地址和查询地址，协议、主机名及端口均匹配时才能自动复用该供应商的 `apiKeyEnv`。省略 `baseURL` 时，插件只依据可独立识别的内置地址判断同源。为不同地址设置查询时，请在高级设置中显式填写该地址对应的 `apiKeyRef`。原生 DeepSeek（含其配置段自定义的接口地址）和其他路由各按自己的凭据与地址核对同源后查询。火山引擎只使用 AK/SK 密钥对。
 
 字段与端点细节见 [适配器指南](./docs/adapters.md)。百分比均表示**已用**。
 
@@ -129,9 +130,9 @@ dsh plugin --profile web add /绝对路径/dsh-plugins/dsh-balance-line
    - **界面方式**：在路由（如 `volces`）行展开“高级”，默认来源会自动识别为 `Volcengine 火山引擎`（也可在“数据源”手动指定）。分别在 `Access Key ID` 和 `Secret Access Key` 输入框粘贴并点“立即保存密钥”，默认写入凭据名 `VOLC_ACCESS_KEY` 与 `VOLC_SECRET_KEY`。
    - **环境变量方式**：也可让宿主进程直接持有环境变量 `VOLC_ACCESS_KEY` 和 `VOLC_SECRET_KEY`（平台凭据服务正常应答时以平台凭据库优先）。
    - **自定义凭据名覆盖**：高级区 AK 对应“凭据名”（`apiKeyRef`，默认 `VOLC_ACCESS_KEY`），SK 对应“Secret Key 凭据名”（`secretKeyRef`，默认 `VOLC_SECRET_KEY`），两者都可改成自定义凭据引用名。**修改任一凭据名后先点“保存设置”，再往对应的凭据输入框粘贴密钥**。改 AK 凭据名时如需换成另一对密钥，请同步检查 SK 凭据名，保证二者同属一个账号。
-5. **固定官方端点**：余额固定请求 `https://billing.volcengineapi.com`（`Action=QueryBalanceAcct`）；套餐固定请求控制面 `https://open.volcengineapi.com`（Coding Plan 用 `GetCodingPlanUsage`，Agent Plan 用 `GetAFPUsage`），均用 AK/SK 做 V4 签名、POST 请求体固定 `{}`、`redirect: 'error'`。设置页对火山源**不显示接口地址编辑框**，只展示当前模式实际请求的官方固定地址。
+5. **固定官方端点**：余额固定请求 `https://billing.volcengineapi.com`（`Action=QueryBalanceAcct`）；套餐固定请求控制面 `https://open.volcengineapi.com`（Coding Plan 用 `GetCodingPlanUsage`，Agent Plan 用 `GetAFPUsage`），两者均使用 AK/SK 做 V4 签名并拒绝重定向。余额使用 GET，套餐使用 POST，请求体固定为 `{}`。设置页对火山源**不显示接口地址编辑框**，只展示当前模式实际请求的官方固定地址。
 6. **自动识别规则**：识别为火山来源仍只认精确路由 id `volces` / `volcengine`（忽略大小写）或官方火山域名 `*.volces.com` / `*.volcengineapi.com`；`doubao-relay` 等第三方中转名**不会**自动绑定火山官方账户。识别为火山源后，`auto` 模式按端点路径分流：含 `/api/coding` 或 `/api/plan` 查对应套餐额度，普通 `/api/v3` 查账户余额；路由 id 明确含 `coding` / `agent-plan` 时也自动选套餐。
-7. **套餐口径与验证状态**：手动选择「Coding Plan」模式时，默认查 Coding Plan（`session`/`weekly`/`monthly` 窗口）；端点路径含 `/api/plan` 或路由 id 含 `agent-plan`/`afp` 时查 Agent Plan（取 5h / 周 / 月三档，跳过日档与配额为 0 的档）。百分比均为**已用 %**；账号未订阅所选套餐导致返回无窗口时显示失败而不伪造零读数。套餐控制面请求按 `cn-beijing` 区域签名。余额与套餐请求均拒绝重定向（`redirect: 'error'`），错误详情只含白名单错误码，不回显 `Message` 或密钥片段；套餐 POST 签名已通过官方 `volc-sdk-golang` 已知测试向量逐字节比对，真实账号套餐窗口与权限/多区域表现见待办清单。
+7. **套餐口径与验证状态**：手动选择「Coding Plan」模式时，默认查 Coding Plan（`session`/`weekly`/`monthly` 窗口）；端点路径含 `/api/plan` 或路由 id 含 `agent-plan`/`afp` 时查 Agent Plan（取 5h / 周 / 月三档，跳过日档与配额数值不大于 0 的档）。百分比均为**已用 %**；账号未订阅所选套餐导致返回无窗口时显示失败而不伪造零读数。套餐控制面请求按 `cn-beijing` 区域签名。余额与套餐请求均拒绝重定向（`redirect: 'error'`），错误详情只含白名单错误码，不回显 `Message` 或密钥片段；套餐 POST 签名已通过官方 `volc-sdk-golang` 已知测试向量逐字节比对，真实账号套餐窗口与权限/多区域表现见待办清单。
 
 ## 刷新与凭据存储
 

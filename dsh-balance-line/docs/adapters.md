@@ -15,7 +15,7 @@
 网络与解析统一规则：
 
 - **重定向**：所有来源请求统一强制 `redirect: 'error'`，不跟随任何 HTTP 重定向。
-- **响应体上限**：最大 1 MiB（`1_048_576` 字节）。`Content-Length` 超限时不读取 body 直接抛错；无 `Content-Length` 或声明偏小时按 `arrayBuffer()` 实际字节数校验。超限为 `parse` 类固定文案 `Response body too large`。
+- **响应体上限为 1 MiB**（1,048,576 字节）。`Content-Length` 超限时直接取消响应流。实际读取时逐块累计解码前的字节数，首次超限即停止并报 `parse` 错误 `Response body too large`。
 - **错误分类**：HTTP 401/403 归 `auth`；HTTP 其他非 2xx 归 `http`；`JSON.parse` 语法错误归 `parse`，详情固定为 `Invalid JSON response`（**不带 V8 原始报错里的响应体片段**）；body 读取中断/超时归 `network`。保留成功值时由刷新层对 AK/SK 做替换脱敏作为第二道保护。
 - 仅未固定端点且适配器声明了镜像时才尝试备用请求。无有效金额/窗口抛 `SourceError`，不以伪造零覆盖成功值。金额按官方字段主单位解析。
 
@@ -23,7 +23,7 @@
 
 ## 字段语义
 
-New API 两行中的 `{base}` 为实例基础地址（保留子路径前缀如 `/newapi`，去末尾斜杠与末尾 `/v1`，拒绝官方 `api.openai.com`）；其余 `{origin}` 为 scheme+host 或 origin 基地址。
+New API 两行中的 `{base}` 为继承或手填的实例基础地址（保留子路径前缀如 `/newapi`，去末尾斜杠与末尾 `/v1`，拒绝官方 `api.openai.com`）；其余 `{origin}` 为 scheme+host 或 origin 基地址。
 
 | 来源/模式 | 请求与鉴权 | 归一化语义 |
 |---|---|---|
@@ -64,8 +64,8 @@ New API 两行中的 `{base}` 为实例基础地址（保留子路径前缀如 `
 - 未知自定义 OpenAI 兼容网关返回 `undefined`，不再默认猜成 Sub2API；需要 Sub2API 时在设置页手动选 `Sub2API` 来源（或通过 `sub2api` 路由 id / 已知 Sub2API 域名命中）。
 - New API 同理：没有统一域名可匹配，**不会**自动套到未知自定义网关；需要手动选择 `New API` 来源，或路由 id 明确含 `newapi`/`new-api` 时才自动建议。小米 MiMo 因 `fixedBaseUrl` 固定打官方域名，自动识别只认精确路由 id（`mimo`/`xiaomi-mimo`/`xiaomimimo`/`mimo-token-plan`/`xiaomi-mimo-token-plan`）或官方 `*.xiaomimimo.com` 域名（模糊 `mimo-relay` 不自动绑定），手动选择时固定查官方；`token-plan` 官方 origin 选择 `coding-plan`，其余默认 `api`；`zai` 因套餐与按量共用域名，`auto` 保持 `coding-plan`。
 
-**镜像与凭据归属统一边界**：所有声明了区域镜像的非固定源（`zai`、`siliconflow`、`minimax` 套餐、`stepfun`）只在 `baseUrl` 缺失或属于其官方区域 origin 时允许回退另一官方区域镜像；当 `baseUrl` 是非官方自定义 origin（如第三方中转）时，`fallbackRequests` 一律返回空，**绝不把凭据回退发往官方域名**。此外 Host 组装 `preferredRefs` 时按实际请求 origin（`fixedBaseUrl` 源取其默认官方 origin）与 provider 声明 origin 比对（provider 未声明 `baseURL` 时声明 origin 回退为目标 origin，保留其 `apiKeyEnv`），第三方 origin 声明的 `apiKeyEnv` 不会被借去请求固定官方主机，已声明但缺值的 `apiKeyEnv` 也不会退回默认密钥。
-- 火山源不因路由 id 含 `doubao` 自动命中（避免 `doubao-relay` 中转路由显示本机火山官方余额）；官方 `ark.cn-beijing.volces.com` 端点可通过域名提示命中 `volcengine`。火山 `auto` 模式分流：端点 pathname 以 `/api/coding` 或 `/api/plan` 开头（或路由 id 含 `coding`/`agent-plan`/`afp`）选 `coding-plan`，普通 `/api/v3` 选 `api`；套餐 `variant` 由 pathname（`/api/plan` → `agent`，`/api/coding` → `coding`）或路由 id 决定。由于 `variant` 参与实例键哈希，Coding Plan 与 Agent Plan 各自拥有独立实例 target；签名源（`secretRefs` 非空）忽略 profile `apiKeyEnv` 作为实例区分维度，保持 `volcengine:api` 简洁键。手动选择 `volcengine` 来源时固定查询官方接口。
+**镜像与凭据归属统一边界**：所有声明了区域镜像的非固定源（`zai`、`siliconflow`、`minimax` 套餐、`stepfun`）只在 `baseUrl` 缺失或属于其官方区域 origin 时允许回退另一官方区域镜像；当 `baseUrl` 是非官方自定义 origin（如第三方中转）时，`fallbackRequests` 一律返回空，**绝不把凭据回退发往官方域名**。此外 Host 组装 `preferredRefs` 时按实际请求 origin（`fixedBaseUrl` 源取其默认官方 origin）与 provider 声明 origin 比对（省略 `baseURL` 时仅以独立识别的内置默认地址作为同源依据，自定义地址需同源声明或显式绑定），第三方 origin 声明的 `apiKeyEnv` 不会被借去请求固定官方主机，已声明但缺值的 `apiKeyEnv` 也不会退回默认密钥。
+- 火山源不因路由 id 含 `doubao` 自动命中（避免 `doubao-relay` 中转路由显示本机火山官方余额）；官方 `ark.cn-beijing.volces.com` 端点可通过域名提示命中 `volcengine`。火山 `auto` 模式分流：端点 pathname 以 `/api/coding` 或 `/api/plan` 开头（或路由 id 含 `coding`/`agent-plan`/`afp`）选 `coding-plan`，普通 `/api/v3` 选 `api`；套餐 `variant` 由 pathname（`/api/plan` → `agent`，`/api/coding` → `coding`）或路由 id 决定。同一 AK/SK 引用对的同类套餐合并查询。由于 `variant` 参与实例键哈希，Coding Plan 与 Agent Plan 各自拥有独立实例 target；签名源（`secretRefs` 非空）忽略 profile `apiKeyEnv` 作为实例区分维度，保持 `volcengine:api` 简洁键。手动选择 `volcengine` 来源时固定查询官方接口。
 
 ## OpenAI Admin 本月消费
 

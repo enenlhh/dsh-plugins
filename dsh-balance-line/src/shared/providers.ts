@@ -50,18 +50,32 @@ export interface ProviderResolution {
 }
 
 /**
- * The scheme+host of a declared endpoint. A DSH provider profile's `baseURL` is an
- * *API* base (`https://api.z.ai/api/paas/v4`), while every adapter here appends its
- * own path to a bare origin, so only the origin is usable as our endpoint.
+ * Parse the provider's HTTP(S) API base. Most billing adapters use only
+ * the origin. Path-mounted sites also need the deployment prefix.
  */
-export function originOf(url: string | undefined): string | undefined {
+function httpEndpoint(url: string | undefined): URL | undefined {
   if (url === undefined) return undefined
   try {
     const parsed = new URL(url.trim())
-    return parsed.origin === 'null' ? undefined : parsed.origin
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed : undefined
   } catch {
     return undefined
   }
+}
+
+export function originOf(url: string | undefined): string | undefined {
+  return httpEndpoint(url)?.origin
+}
+
+/** Path-bearing endpoint shared by the host and client. Never carry URL credentials or query values. */
+export function endpointHintOf(value: string | undefined): string | undefined {
+  const url = httpEndpoint(value)
+  return url === undefined ? undefined : url.origin + url.pathname
+}
+
+/** New API strips exactly one trailing /v1. Other path components identify the site. */
+export function newApiSiteBase(value: string | undefined): string | undefined {
+  return endpointHintOf(value)?.replace(/\/+$/, '').replace(/\/v1$/i, '')
 }
 
 /** Kimi Code and Moonshot use distinct keys and billing endpoints. */
@@ -149,9 +163,7 @@ function hash32(text: string, seed: number): string {
 }
 
 /**
- * Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
- * used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
- * which is identical on Host and Client (`entry.baseUrl` when set, else origin of `endpointHint`), so both sides compute the exact same key.
+ * Canonical request base for adapters that drop the API version suffix.
  */
 function baseKeyOf(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
@@ -178,9 +190,10 @@ export function instanceTargetKey(
 
   const hasSecretPair = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0
   const effectiveOwnerKeyEnv = hasSecretPair ? undefined : ownerKeyEnv
+  const base = sourceId === 'newapi' ? newApiSiteBase : baseKeyOf
   const effectiveBase = source?.fixedBaseUrl === true
     ? originOfDefault(source, mode)
-    : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode)
+    : base(resolution.baseUrl) ?? originOfDefault(source, mode)
   const officialBases = officialOriginsFor(source, mode).map(baseKeyOf)
   const onOfficialOrigin = effectiveBase !== undefined && officialBases.includes(effectiveBase)
   const hasExplicitRef = resolution.apiKeyRef !== undefined || resolution.secretKeyRef !== undefined
@@ -188,8 +201,10 @@ export function instanceTargetKey(
   const nonDefaultOwnerEnv = effectiveOwnerKeyEnv !== undefined && effectiveOwnerKeyEnv !== defaultRef
   if (onOfficialOrigin && !hasExplicitRef && !nonDefaultOwnerEnv && resolution.variant === undefined) return baseKey
 
-  const credentialIdentity = resolution.apiKeyRef !== undefined
-    ? `ref:${resolution.apiKeyRef}`
+  const accessRef = resolution.apiKeyRef ?? (hasSecretPair ? defaultRef : undefined)
+  const secretRef = resolution.secretKeyRef ?? source?.secretCredentialRefs?.[mode]?.[0]
+  const credentialIdentity = accessRef !== undefined
+    ? `ref:${accessRef}`
     : effectiveOwnerKeyEnv !== undefined
       ? `env:${effectiveOwnerKeyEnv}`
       : mode === 'admin' ? '' : `provider:${resolution.provider}`
@@ -197,7 +212,7 @@ export function instanceTargetKey(
     effectiveBase ?? '',
     resolution.variant ?? '',
     credentialIdentity,
-    resolution.secretKeyRef ?? '',
+    secretRef ?? '',
     mode === 'admin' ? (resolution.userId ?? '') : '',
   ]
   const serialized = JSON.stringify(parts)
@@ -241,7 +256,7 @@ export function resolveProvider(input: ResolveProviderInput): ProviderResolution
   const entry = Object.hasOwn(input.config.providers, input.provider) ? input.config.providers[input.provider] : undefined
   const accountMode = entry?.mode === 'account' || ((entry?.mode ?? 'auto') === 'auto' && input.provider === 'deepseek-account')
   let sourceId = entry?.sourceId ?? suggestSourceId(input.provider, accountMode ? undefined : entry?.baseUrl ?? input.endpointHint) ?? null
-  const declared = originOf(input.endpointHint)
+  const declared = sourceId === 'newapi' ? endpointHintOf(input.endpointHint) : originOf(input.endpointHint)
   const explicitBaseUrl = entry?.baseUrl
   const baseUrl = explicitBaseUrl ?? declared
   const apiKeyRef = entry?.apiKeyRef
@@ -298,7 +313,7 @@ export function resolveProvider(input: ResolveProviderInput): ProviderResolution
     }
     // Self-hosted admin reads (e.g. New API account balance): the endpoint names
     // the instance and must be present before anything can be queried.
-    const adminBaseUrl = entry.baseUrl ?? input.endpointHint
+    const adminBaseUrl = baseUrl
     if (adminBaseUrl === undefined || adminBaseUrl.trim() === '') {
       return { provider: input.provider, sourceId, mode: null, reason: 'needs-endpoint' }
     }

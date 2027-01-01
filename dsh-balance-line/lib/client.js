@@ -544,18 +544,29 @@ window.__ModuleLoader__.load({
 		}
 		// src/shared/providers.ts
 		/**
-		* The scheme+host of a declared endpoint. A DSH provider profile's `baseURL` is an
-		* *API* base (`https://api.z.ai/api/paas/v4`), while every adapter here appends its
-		* own path to a bare origin, so only the origin is usable as our endpoint.
+		* Parse the provider's HTTP(S) API base. Most billing adapters use only
+		* the origin. Path-mounted sites also need the deployment prefix.
 		*/
-		function originOf(url) {
+		function httpEndpoint(url) {
 			if (url === void 0) return void 0;
 			try {
 				const parsed = new URL(url.trim());
-				return parsed.origin === "null" ? void 0 : parsed.origin;
+				return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed : void 0;
 			} catch {
 				return;
 			}
+		}
+		function originOf(url) {
+			return httpEndpoint(url)?.origin;
+		}
+		/** Path-bearing endpoint shared by the host and client. Never carry URL credentials or query values. */
+		function endpointHintOf(value) {
+			const url = httpEndpoint(value);
+			return url === void 0 ? void 0 : url.origin + url.pathname;
+		}
+		/** New API strips exactly one trailing /v1. Other path components identify the site. */
+		function newApiSiteBase(value) {
+			return endpointHintOf(value)?.replace(/\/+$/, "").replace(/\/v1$/i, "");
 		}
 		/** Kimi Code and Moonshot use distinct keys and billing endpoints. */
 		function kimiMode(provider, endpoint) {
@@ -633,9 +644,7 @@ window.__ModuleLoader__.load({
 			return hash.toString(16).padStart(8, "0");
 		}
 		/**
-		* Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
-		* used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
-		* which is identical on Host and Client (`entry.baseUrl` when set, else origin of `endpointHint`), so both sides compute the exact same key.
+		* Canonical request base for adapters that drop the API version suffix.
 		*/
 		function baseKeyOf(value) {
 			if (value === void 0) return void 0;
@@ -654,19 +663,23 @@ window.__ModuleLoader__.load({
 			const mode = resolution.mode;
 			const baseKey = `${sourceId}:${mode}`;
 			if (mode === "account") return baseKey;
-			const effectiveOwnerKeyEnv = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0 ? void 0 : ownerKeyEnv;
-			const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode);
+			const hasSecretPair = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0;
+			const effectiveOwnerKeyEnv = hasSecretPair ? void 0 : ownerKeyEnv;
+			const base = sourceId === "newapi" ? newApiSiteBase : baseKeyOf;
+			const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : base(resolution.baseUrl) ?? originOfDefault(source, mode);
 			const officialBases = officialOriginsFor(source, mode).map(baseKeyOf);
 			const onOfficialOrigin = effectiveBase !== void 0 && officialBases.includes(effectiveBase);
 			const hasExplicitRef = resolution.apiKeyRef !== void 0 || resolution.secretKeyRef !== void 0;
 			const defaultRef = source?.credentialRefs[mode]?.[0];
 			if (onOfficialOrigin && !hasExplicitRef && !(effectiveOwnerKeyEnv !== void 0 && effectiveOwnerKeyEnv !== defaultRef) && resolution.variant === void 0) return baseKey;
-			const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : effectiveOwnerKeyEnv !== void 0 ? `env:${effectiveOwnerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
+			const accessRef = resolution.apiKeyRef ?? (hasSecretPair ? defaultRef : void 0);
+			const secretRef = resolution.secretKeyRef ?? source?.secretCredentialRefs?.[mode]?.[0];
+			const credentialIdentity = accessRef !== void 0 ? `ref:${accessRef}` : effectiveOwnerKeyEnv !== void 0 ? `env:${effectiveOwnerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
 			const parts = [
 				effectiveBase ?? "",
 				resolution.variant ?? "",
 				credentialIdentity,
-				resolution.secretKeyRef ?? "",
+				secretRef ?? "",
 				mode === "admin" ? resolution.userId ?? "" : ""
 			];
 			const serialized = JSON.stringify(parts);
@@ -700,7 +713,7 @@ window.__ModuleLoader__.load({
 			const entry = Object.hasOwn(input.config.providers, input.provider) ? input.config.providers[input.provider] : void 0;
 			const accountMode = entry?.mode === "account" || (entry?.mode ?? "auto") === "auto" && input.provider === "deepseek-account";
 			let sourceId = entry?.sourceId ?? suggestSourceId(input.provider, accountMode ? void 0 : entry?.baseUrl ?? input.endpointHint) ?? null;
-			const declared = originOf(input.endpointHint);
+			const declared = sourceId === "newapi" ? endpointHintOf(input.endpointHint) : originOf(input.endpointHint);
 			const explicitBaseUrl = entry?.baseUrl;
 			const baseUrl = explicitBaseUrl ?? declared;
 			const apiKeyRef = entry?.apiKeyRef;
@@ -756,7 +769,7 @@ window.__ModuleLoader__.load({
 						...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
 					}, source, ownerKeyEnv);
 				}
-				const adminBaseUrl = entry.baseUrl ?? input.endpointHint;
+				const adminBaseUrl = baseUrl;
 				if (adminBaseUrl === void 0 || adminBaseUrl.trim() === "") return {
 					provider: input.provider,
 					sourceId,
@@ -2588,7 +2601,7 @@ window.__ModuleLoader__.load({
 			baseUrlInherited: "正在使用供应商接口地址 {baseUrl}；留空可继续复用。",
 			baseUrlRequired: "此数据源必须填写你自己实例的接口地址",
 			apiKeyRef: "凭据名（可选）",
-			apiKeyRefHint: "留空则自动探测；填写后优先使用该凭据名。",
+			apiKeyRefHint: "填写后优先使用该凭据名。自定义查询地址与供应商地址无法确认同源时，请指定该地址对应的凭据名。",
 			secretKeyRef: "Secret Key 凭据名（可选）",
 			secretKeyRefHint: "留空默认读取 VOLC_SECRET_KEY；须与上方 Access Key 属于同一火山账号。修改凭据名后先保存设置，再填写密钥。",
 			secretKeyMissing: "Secret Key 未配置",
@@ -2726,7 +2739,7 @@ window.__ModuleLoader__.load({
 			baseUrlInherited: "Using the provider endpoint {baseUrl}; leave blank to keep using it.",
 			baseUrlRequired: "This data source needs the endpoint of your own instance",
 			apiKeyRef: "Credential name (optional)",
-			apiKeyRefHint: "Leave blank to auto-detect; when set, this ref is tried first.",
+			apiKeyRefHint: "This ref takes priority. For a custom query address, specify its credential ref unless the provider has a matching origin.",
 			secretKeyRef: "Secret Key credential name (optional)",
 			secretKeyRefHint: "Defaults to VOLC_SECRET_KEY. Must belong to the same Volcengine account as the Access Key above; save settings after changing ref names.",
 			secretKeyMissing: "Secret Key not configured",

@@ -494,18 +494,29 @@ function suggestSourceId(providerId, baseUrl) {
 }
 // src/shared/providers.ts
 /**
-* The scheme+host of a declared endpoint. A DSH provider profile's `baseURL` is an
-* *API* base (`https://api.z.ai/api/paas/v4`), while every adapter here appends its
-* own path to a bare origin, so only the origin is usable as our endpoint.
+* Parse the provider's HTTP(S) API base. Most billing adapters use only
+* the origin. Path-mounted sites also need the deployment prefix.
 */
-function originOf$3(url) {
+function httpEndpoint(url) {
 	if (url === void 0) return void 0;
 	try {
 		const parsed = new URL(url.trim());
-		return parsed.origin === "null" ? void 0 : parsed.origin;
+		return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed : void 0;
 	} catch {
 		return;
 	}
+}
+function originOf$3(url) {
+	return httpEndpoint(url)?.origin;
+}
+/** Path-bearing endpoint shared by the host and client. Never carry URL credentials or query values. */
+function endpointHintOf(value) {
+	const url = httpEndpoint(value);
+	return url === void 0 ? void 0 : url.origin + url.pathname;
+}
+/** New API strips exactly one trailing /v1. Other path components identify the site. */
+function newApiSiteBase(value) {
+	return endpointHintOf(value)?.replace(/\/+$/, "").replace(/\/v1$/i, "");
 }
 /** Kimi Code and Moonshot use distinct keys and billing endpoints. */
 function kimiMode(provider, endpoint) {
@@ -583,9 +594,7 @@ function hash32(text, seed) {
 	return hash.toString(16).padStart(8, "0");
 }
 /**
-* Canonical request base (origin plus any non-`/vN` sub-path, no trailing `/v1`)
-* used by adapters such as New API and DeepSeek. Derived from `resolution.baseUrl`,
-* which is identical on Host and Client (`entry.baseUrl` when set, else origin of `endpointHint`), so both sides compute the exact same key.
+* Canonical request base for adapters that drop the API version suffix.
 */
 function baseKeyOf(value) {
 	if (value === void 0) return void 0;
@@ -604,19 +613,23 @@ function instanceTargetKey(source, resolution, ownerKeyEnv) {
 	const mode = resolution.mode;
 	const baseKey = `${sourceId}:${mode}`;
 	if (mode === "account") return baseKey;
-	const effectiveOwnerKeyEnv = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0 ? void 0 : ownerKeyEnv;
-	const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : baseKeyOf(resolution.baseUrl) ?? originOfDefault(source, mode);
+	const hasSecretPair = (source?.secretCredentialRefs?.[mode]?.length ?? 0) > 0;
+	const effectiveOwnerKeyEnv = hasSecretPair ? void 0 : ownerKeyEnv;
+	const base = sourceId === "newapi" ? newApiSiteBase : baseKeyOf;
+	const effectiveBase = source?.fixedBaseUrl === true ? originOfDefault(source, mode) : base(resolution.baseUrl) ?? originOfDefault(source, mode);
 	const officialBases = officialOriginsFor(source, mode).map(baseKeyOf);
 	const onOfficialOrigin = effectiveBase !== void 0 && officialBases.includes(effectiveBase);
 	const hasExplicitRef = resolution.apiKeyRef !== void 0 || resolution.secretKeyRef !== void 0;
 	const defaultRef = source?.credentialRefs[mode]?.[0];
 	if (onOfficialOrigin && !hasExplicitRef && !(effectiveOwnerKeyEnv !== void 0 && effectiveOwnerKeyEnv !== defaultRef) && resolution.variant === void 0) return baseKey;
-	const credentialIdentity = resolution.apiKeyRef !== void 0 ? `ref:${resolution.apiKeyRef}` : effectiveOwnerKeyEnv !== void 0 ? `env:${effectiveOwnerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
+	const accessRef = resolution.apiKeyRef ?? (hasSecretPair ? defaultRef : void 0);
+	const secretRef = resolution.secretKeyRef ?? source?.secretCredentialRefs?.[mode]?.[0];
+	const credentialIdentity = accessRef !== void 0 ? `ref:${accessRef}` : effectiveOwnerKeyEnv !== void 0 ? `env:${effectiveOwnerKeyEnv}` : mode === "admin" ? "" : `provider:${resolution.provider}`;
 	const parts = [
 		effectiveBase ?? "",
 		resolution.variant ?? "",
 		credentialIdentity,
-		resolution.secretKeyRef ?? "",
+		secretRef ?? "",
 		mode === "admin" ? resolution.userId ?? "" : ""
 	];
 	const serialized = JSON.stringify(parts);
@@ -650,7 +663,7 @@ function resolveProvider(input) {
 	const entry = Object.hasOwn(input.config.providers, input.provider) ? input.config.providers[input.provider] : void 0;
 	const accountMode = entry?.mode === "account" || (entry?.mode ?? "auto") === "auto" && input.provider === "deepseek-account";
 	let sourceId = entry?.sourceId ?? suggestSourceId(input.provider, accountMode ? void 0 : entry?.baseUrl ?? input.endpointHint) ?? null;
-	const declared = originOf$3(input.endpointHint);
+	const declared = sourceId === "newapi" ? endpointHintOf(input.endpointHint) : originOf$3(input.endpointHint);
 	const explicitBaseUrl = entry?.baseUrl;
 	const baseUrl = explicitBaseUrl ?? declared;
 	const apiKeyRef = entry?.apiKeyRef;
@@ -706,7 +719,7 @@ function resolveProvider(input) {
 				...entry.adminKeyRef === void 0 ? {} : { apiKeyRef: entry.adminKeyRef }
 			}, source, ownerKeyEnv);
 		}
-		const adminBaseUrl = entry.baseUrl ?? input.endpointHint;
+		const adminBaseUrl = baseUrl;
 		if (adminBaseUrl === void 0 || adminBaseUrl.trim() === "") return {
 			provider: input.provider,
 			sourceId,
@@ -1239,16 +1252,10 @@ function isFiniteNumber(value) {
 */
 function siteBase(baseUrl) {
 	if (baseUrl === void 0 || baseUrl.trim() === "") throw new SourceError("config", "New API requires the endpoint of your instance");
-	let url;
-	try {
-		url = new URL(baseUrl.trim());
-	} catch {
-		throw new SourceError("config", "Invalid New API endpoint URL");
-	}
-	if (url.protocol !== "https:" && url.protocol !== "http:") throw new SourceError("config", "New API endpoint must use HTTP(S)");
-	if (url.hostname.replace(/\.$/, "") === "api.openai.com") throw new SourceError("config", "Official OpenAI endpoints are not a New API source");
-	const path = url.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
-	return `${url.origin}${path}`;
+	const base = newApiSiteBase(baseUrl);
+	if (base === void 0) throw new SourceError("config", "Invalid New API endpoint URL");
+	if (new URL(base).hostname.replace(/\.$/, "") === "api.openai.com") throw new SourceError("config", "Official OpenAI endpoints are not a New API source");
+	return base;
 }
 /**
 * Narrow auth-only patterns for New API's HTTP-200 `{ success: false, message }`
@@ -2389,13 +2396,14 @@ function parseCodingPlanWindows(result) {
 function parseAgentBucket(value) {
 	const bucket = asRecord$2(value);
 	if (bucket === void 0) return void 0;
+	const limit = toFiniteNumber(bucket.Quota ?? bucket.Total);
+	if (limit !== void 0 && limit <= 0) return void 0;
 	let usedPercent;
 	const percent = toFiniteNumber(bucket.Percent);
 	if (percent !== void 0 && percent >= 0) usedPercent = clampPercent(percent);
 	else {
 		const used = toFiniteNumber(bucket.Used);
-		const limit = toFiniteNumber(bucket.Quota) ?? toFiniteNumber(bucket.Total);
-		if (used === void 0 || limit === void 0 || limit <= 0) return void 0;
+		if (used === void 0 || used < 0 || limit === void 0) return void 0;
 		usedPercent = clampPercent(used / limit * 100);
 	}
 	const resetsAt = normalizeResetAt(bucket.ResetTime) ?? normalizeResetAt(bucket.ResetTimestamp);
@@ -2968,6 +2976,7 @@ async function describeSecret(source, mode, lookup, overrideRef) {
 }
 // src/host/provider-refs.ts
 const CATALOG = toSourceCatalog();
+const NATIVE_DEEPSEEK_IDS = ["deepseek", "deepseek-official"];
 function asRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
@@ -2989,28 +2998,50 @@ function providerCredentialRefs(input) {
 		if (input.mode !== void 0 && resolution.mode !== input.mode) return [];
 		if (input.baseUrl !== void 0) {
 			const targetOrigin = originOf$3(input.baseUrl);
-			const declaredOrigin = originOf$3(baseUrl) ?? targetOrigin;
+			const sourceEntry = CATALOG.find((entry) => entry.id === input.sourceId);
+			const declaredOrigin = profile.baseURL === void 0 ? originOf$3(sourceEntry?.defaultBaseUrl[resolution.mode]) : originOf$3(baseUrl);
 			if (targetOrigin === void 0 || declaredOrigin === void 0 || targetOrigin !== declaredOrigin) return [];
 		}
 		ref = profile.apiKeyEnv;
-	} else if (input.sourceId === "deepseek" && ["deepseek", "deepseek-official"].includes(input.provider)) {
-		if (input.baseUrl !== void 0 && originOf$3(input.baseUrl) !== "https://api.deepseek.com") return [];
-		ref = asRecord(input.deepseekSettings)?.apiKeyEnv;
+	} else if (input.sourceId === "deepseek" && NATIVE_DEEPSEEK_IDS.includes(input.provider)) {
+		const settings = asRecord(input.deepseekSettings);
+		const declaredOrigin = originOf$3(typeof settings?.baseURL === "string" && settings.baseURL.trim() !== "" ? settings.baseURL : "https://api.deepseek.com") ?? "https://api.deepseek.com";
+		if (input.baseUrl !== void 0 && originOf$3(input.baseUrl) !== declaredOrigin) return [];
+		ref = settings?.apiKeyEnv;
 	}
 	return typeof ref === "string" && ref.trim() !== "" ? [ref.trim()] : [];
 }
 /**
-* The `apiKeyEnv` ref names each DSH provider declares (names only, never values).
-* Shared with the browser over RPC so both halves compute the same instance key.
+* Bind the owner ref before deduplication. The very same names determine target
+* identity, credential lookup, and the browser's snapshot key.
 */
-function providerKeyEnvs(piAiSettings) {
+function providerKeyEnvs(piAiSettings, deepseekSettings, config = DEFAULT_CONFIG) {
 	const providers = asRecord(asRecord(piAiSettings)?.providers);
 	const result = {};
-	if (providers === void 0) return result;
-	for (const [providerId, raw] of Object.entries(providers)) {
-		if (providerId === "__proto__" || providerId === "constructor" || providerId === "prototype") continue;
-		const ref = asRecord(raw)?.apiKeyEnv;
-		if (typeof ref === "string" && ref.trim() !== "") result[providerId] = ref.trim();
+	const hints = providerEndpointHints(piAiSettings, deepseekSettings);
+	const owners = /* @__PURE__ */ new Set([...Object.keys(providers ?? {}), ...NATIVE_DEEPSEEK_IDS]);
+	for (const provider of owners) {
+		if (provider === "__proto__" || provider === "constructor" || provider === "prototype") continue;
+		const route = resolveProvider({
+			provider,
+			config,
+			catalog: CATALOG,
+			endpointHint: hints[provider]
+		});
+		if (route.mode === null || route.sourceId === null) continue;
+		const source = CATALOG.find((entry) => entry.id === route.sourceId);
+		if (source === void 0 || source.secretCredentialRefs?.[route.mode]?.length) continue;
+		const baseUrl = source.fixedBaseUrl ? source.defaultBaseUrl[route.mode] : route.baseUrl ?? source.defaultBaseUrl[route.mode];
+		const [ref] = providerCredentialRefs({
+			provider,
+			sourceId: route.sourceId,
+			mode: route.mode,
+			baseUrl,
+			config,
+			piAiSettings,
+			deepseekSettings
+		});
+		if (ref !== void 0) result[provider] = ref;
 	}
 	return result;
 }
@@ -3019,16 +3050,21 @@ function providerKeyEnvs(piAiSettings) {
 * `baseURL`). Its origin also supplies the account request endpoint, and a
 * sanitized origin is shared with the browser for consistent resolution.
 */
-function providerEndpointHints(piAiSettings) {
+function providerEndpointHints(piAiSettings, deepseekSettings) {
 	const providers = asRecord(asRecord(piAiSettings)?.providers);
 	const hints = {};
-	if (providers === void 0) return hints;
-	for (const [providerId, raw] of Object.entries(providers)) {
+	if (providers !== void 0) for (const [providerId, raw] of Object.entries(providers)) {
 		const profile = asRecord(raw);
 		const baseUrl = profile === void 0 ? void 0 : profile.baseURL;
 		if (typeof baseUrl !== "string") continue;
 		const trimmed = baseUrl.trim();
 		if (trimmed !== "") hints[providerId] = trimmed;
+	}
+	const dsSettings = asRecord(deepseekSettings);
+	const dsBase = typeof dsSettings?.baseURL === "string" ? dsSettings.baseURL.trim() : "";
+	if (dsBase !== "" && originOf$3(dsBase) !== void 0) for (const id of NATIVE_DEEPSEEK_IDS) {
+		if (providers !== void 0 && asRecord(providers[id]) !== void 0) continue;
+		hints[id] = dsBase;
 	}
 	return hints;
 }
@@ -3133,6 +3169,44 @@ function toSourceError(error) {
 function ensureActive(signal) {
 	if (signal?.aborted === true) throw new SourceError("network", "request aborted");
 }
+/** Consume fetch's decoded bytes incrementally, including chunked and compressed responses. */
+async function readBody(response, signal) {
+	const decoder = new TextDecoder();
+	const tooLarge = () => new SourceError("parse", "Response body too large");
+	const length = response.headers?.get("content-length");
+	if (length != null && /^\d+$/.test(length.trim()) && Number(length) > 1048576) {
+		response.body?.cancel().catch(() => {});
+		throw tooLarge();
+	}
+	if (response.body == null) {
+		const bytes = await response.arrayBuffer();
+		if (bytes.byteLength > 1048576) throw tooLarge();
+		return decoder.decode(bytes);
+	}
+	const reader = response.body.getReader();
+	const cancel = () => {
+		reader.cancel().catch(() => {});
+	};
+	signal?.addEventListener("abort", cancel, { once: true });
+	let total = 0;
+	let text = "";
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			ensureActive(signal);
+			if (done) return text + decoder.decode();
+			total += value.byteLength;
+			if (total > 1048576) {
+				cancel();
+				throw tooLarge();
+			}
+			text += decoder.decode(value, { stream: true });
+		}
+	} finally {
+		signal?.removeEventListener("abort", cancel);
+		reader.releaseLock();
+	}
+}
 async function fetchPayload(request, deps) {
 	ensureActive(deps.signal);
 	const timeoutMs = deps.timeoutMs ?? 15e3;
@@ -3160,22 +3234,22 @@ async function fetchPayload(request, deps) {
 		}
 		ensureActive(deps.signal);
 		ensureActive(signal);
-		if (!response.ok) throw new SourceError(failureKindForStatus(response.status), `HTTP ${response.status}`);
-		const contentLength = response.headers?.get("content-length");
-		if (contentLength != null && /^\d+$/.test(contentLength.trim()) && Number(contentLength.trim()) > 1048576) throw new SourceError("parse", "Response body too large");
-		let bytes;
+		if (!response.ok) {
+			response.body?.cancel().catch(() => {});
+			throw new SourceError(failureKindForStatus(response.status), `HTTP ${response.status}`);
+		}
+		let text;
 		try {
-			bytes = await response.arrayBuffer();
+			text = await readBody(response, signal);
 		} catch (error) {
 			ensureActive(deps.signal);
 			ensureActive(signal);
-			throw new SourceError("network", messageOf(error));
+			throw toSourceError(error);
 		}
 		ensureActive(deps.signal);
 		ensureActive(signal);
-		if (bytes.byteLength > 1048576) throw new SourceError("parse", "Response body too large");
 		try {
-			return JSON.parse(new TextDecoder().decode(bytes));
+			return JSON.parse(text);
 		} catch {
 			throw new SourceError("parse", "Invalid JSON response");
 		}
@@ -3522,7 +3596,18 @@ var BalanceLineService = class {
 	*/
 	async getState(force) {
 		const options = force === true ? { force: true } : { onlyIfMissing: true };
-		await Promise.allSettled(this.deps.targets().map((target) => this.deps.store.refresh(target.key, options)));
+		const seen = /* @__PURE__ */ new Set();
+		for (let round = 0; round < 4; round += 1) {
+			const pending = this.deps.targets().filter((target) => !seen.has(target.key));
+			if (pending.length === 0) break;
+			for (const target of pending) seen.add(target.key);
+			const roundOptions = round === 0 ? options : {
+				...options,
+				force: false,
+				onlyIfMissing: true
+			};
+			await Promise.allSettled(pending.map((target) => this.deps.store.refresh(target.key, roundOptions)));
+		}
 		const keyEnvs = this.deps.keyEnvs?.();
 		return {
 			sources: this.deps.catalog(),
@@ -3783,10 +3868,11 @@ function createBalanceLine(ctx, deps = {}) {
 			ids = void 0;
 		}
 		const piAiSettings = readNamespace(ctx, "llm-pi-ai");
+		const deepseekSettings = readNamespace(ctx, "llm-deepseek") ?? readNamespace(ctx, "llm-deepseek-api-key");
 		return {
 			ids,
-			hints: providerEndpointHints(piAiSettings),
-			keyEnvs: providerKeyEnvs(piAiSettings)
+			hints: providerEndpointHints(piAiSettings, deepseekSettings),
+			keyEnvs: providerKeyEnvs(piAiSettings, deepseekSettings, config)
 		};
 	};
 	const targets = () => {
@@ -3795,18 +3881,13 @@ function createBalanceLine(ctx, deps = {}) {
 			providers: ids,
 			endpointHints: hints,
 			keyEnvs
-		}).map((target) => ({
-			...target,
-			preferredRefs: providerCredentialRefs({
-				sourceId: target.sourceId,
-				provider: target.provider,
-				baseUrl: target.baseUrl ?? findSource(target.sourceId)?.defaultBaseUrl(target.mode),
-				mode: target.mode,
-				config,
-				deepseekSettings: readNamespace(ctx, "llm-deepseek") ?? readNamespace(ctx, "llm-deepseek-api-key"),
-				piAiSettings: readNamespace(ctx, "llm-pi-ai")
-			})
-		}));
+		}).map((target) => {
+			const ref = target.provider === void 0 ? void 0 : keyEnvs[target.provider];
+			return {
+				...target,
+				preferredRefs: ref === void 0 ? [] : [ref]
+			};
+		});
 	};
 	const optionsFor = (target) => {
 		const overrideRef = target.apiKeyRef;
@@ -3870,13 +3951,8 @@ function createBalanceLine(ctx, deps = {}) {
 		targets,
 		catalog: () => catalog,
 		endpointHints: () => Object.fromEntries(Object.entries(providerFacts().hints).flatMap(([provider, endpoint]) => {
-			try {
-				const url = new URL(endpoint);
-				if (url.protocol !== "https:" && url.protocol !== "http:") return [];
-				return [[provider, `${url.origin}${url.pathname}`]];
-			} catch {
-				return [];
-			}
+			const hint = endpointHintOf(endpoint);
+			return hint === void 0 ? [] : [[provider, hint]];
 		})),
 		keyEnvs: () => providerFacts().keyEnvs,
 		describe: async (target) => {

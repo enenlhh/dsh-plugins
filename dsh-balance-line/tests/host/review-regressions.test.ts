@@ -10,6 +10,7 @@ import { BalanceLineStore } from '../../src/host/refresh.ts'
 import { findSource } from '../../src/host/sources/index.ts'
 import { newapi, parseNewApiStatusPolicy, readNewApiUsage } from '../../src/host/sources/newapi.ts'
 import { stepfun } from '../../src/host/sources/stepfun.ts'
+import { volcengine } from '../../src/host/sources/volcengine.ts'
 import { minimax } from '../../src/host/sources/minimax.ts'
 import { SourceError } from '../../src/host/sources/types.ts'
 import { readUsage, type FetchLike, type HttpResponseLike } from '../../src/host/read.ts'
@@ -139,6 +140,37 @@ test('owner apiKeyEnv without baseURL is respected and never falls back to defau
   const s2 = await second.service.getState(true)
   assert.deepEqual(headersB, [])
   assert.equal(Object.values(s2.snapshots)[0]?.error?.kind, 'config')
+})
+
+test('New API uses the same canonical site and client key for inherited and pinned paths', async () => {
+  const requests: string[] = []
+  const host = makeHost({
+    settings: { providers: {
+      inherited: { sourceId: 'newapi', mode: 'api' },
+      pinned: { sourceId: 'newapi', mode: 'api', baseUrl: 'https://gateway.example/team/v1/' },
+      other: { sourceId: 'newapi', mode: 'api' },
+    } },
+    piProfiles: {
+      inherited: { baseURL: 'https://gateway.example/team/v1?ignored=foo#bar', apiKeyEnv: 'RELAY' },
+      pinned: { baseURL: 'https://gateway.example/team/v1', apiKeyEnv: 'RELAY' },
+      other: { baseURL: 'https://gateway.example/team/v2/v1', apiKeyEnv: 'RELAY' },
+    },
+    credentials: { RELAY: 'mock-relay' },
+    providers: ['inherited', 'pinned', 'other'],
+    fetchImpl: async url => {
+      requests.push(new URL(url).pathname)
+      return jsonResponse(url.endsWith('/usage') ? { total_usage: 200 } : { hard_limit_usd: 15 })
+    },
+  })
+  const view = await host.service.getState(false)
+  assert.deepEqual(requests.sort(), ['/team', '/team/v2'].flatMap(prefix =>
+    ['/dashboard/billing/subscription', '/dashboard/billing/usage'].map(suffix => prefix + suffix)).sort())
+  assert.equal(Object.keys(view.snapshots).length, 2)
+  for (const provider of ['inherited', 'other']) {
+    const key = resolveProvider({ provider, config: normalizeConfig({ providers: { [provider]: { sourceId: 'newapi', mode: 'api' } } }),
+      catalog: view.sources, endpointHint: view.endpointHints?.[provider], ownerKeyEnv: view.keyEnvs?.[provider] }).key!
+    assert.equal(view.snapshots[key]?.balances[0]?.amount, 13)
+  }
 })
 
 test('New API explicit sub-path base URLs on the same origin get distinct instance keys', () => {
@@ -271,4 +303,88 @@ test('wallet targets do not lose cached reading across UTC month rollover (only 
   clockMs = Date.UTC(2026, 1, 1, 0, 1)
   assert.equal(store.snapshots()['newapi:admin:abc']?.balances[0]?.amount, 50, 'wallet balance survives UTC month change')
   store.stop()
+})
+
+test('native llm-deepseek with a custom baseURL and apiKeyEnv reads that proxy, never official api.deepseek.com, with matching Client key', async () => {
+  const requests: Array<{ url: string; auth?: string }> = []
+  const ctx = {
+    get(name: string) {
+      if (name === 'llm') return { listProviders: () => [{ id: 'deepseek-official' }] }
+      if (name === 'configEditor') {
+        return { entries: () => [
+          { options: { id: 'llm-deepseek' }, fiber: { config: { baseURL: 'https://my-ds-proxy.example/v1', apiKeyEnv: 'PROXY_DS_KEY' } } },
+          { options: { id: 'llm-pi-ai' }, fiber: { config: { providers: {} } } },
+        ] }
+      }
+      if (name === 'credentials') {
+        return {
+          resolve: async (ref: string) => ref === 'PROXY_DS_KEY'
+            ? { value: 'proxy-secret-key', source: 'store' }
+            : ref === 'DEEPSEEK_API_KEY' ? { value: 'official-secret-key', source: 'store' } : undefined,
+          describe: async (ref: string) => ({ configured: ref === 'PROXY_DS_KEY', source: 'store', writable: true }),
+        }
+      }
+      return undefined
+    },
+    on: () => () => undefined, provide: () => undefined, effect: (cb: () => void) => cb(), timeout: () => () => undefined, interval: () => () => undefined,
+  } as unknown as PluginContextLike
+  const service = createBalanceLine(ctx, {
+    config: { get: () => ({}) }, credentialFallback: false,
+    fetch: async (url, init) => {
+      requests.push({ url, auth: init.headers.authorization })
+      return jsonResponse({ balance_infos: [{ currency: 'CNY', total_balance: '33.5' }] })
+    },
+  })
+  const state = await service.getState(true)
+  assert.ok(requests.length > 0)
+  assert.ok(requests.every(r => r.url.startsWith('https://my-ds-proxy.example/')), `must query the configured native baseURL origin, got: ${requests.map(r => r.url).join(', ')}`)
+  assert.ok(requests.every(r => r.auth === 'Bearer proxy-secret-key'), 'must use the matching proxy apiKeyEnv')
+  assert.equal(JSON.stringify(state).includes('proxy-secret-key'), false)
+
+  const config = normalizeConfig({})
+  const clientKey = resolveProvider({
+    provider: 'deepseek-official', config, catalog: state.sources,
+    endpointHint: state.endpointHints?.['deepseek-official'],
+    ...(state.keyEnvs?.['deepseek-official'] === undefined ? {} : { ownerKeyEnv: state.keyEnvs['deepseek-official'] }),
+  }).key!
+  assert.ok(clientKey in state.snapshots, `Client key ${clientKey} must exist in snapshots ${Object.keys(state.snapshots).join(', ')}`)
+  assert.equal(state.snapshots[clientKey]?.balances[0]?.amount, 33.5)
+})
+
+test('explicit mode override on a profile without baseURL keeps owner apiKeyEnv and never falls back to default key', async () => {
+  const authHeaders: string[] = []
+  const host = makeHost({
+    settings: { providers: { 'kimi-code-x': { mode: 'api' } } },
+    piProfiles: { 'kimi-code-x': { apiKeyEnv: 'OWNER_KIMI_KEY' } },
+    credentials: { OWNER_KIMI_KEY: 'owner-kimi-secret', MOONSHOT_API_KEY: 'default-moonshot-secret' },
+    providers: ['kimi-code-x'],
+    fetchImpl: async (_url, init) => {
+      authHeaders.push(init.headers.authorization ?? '')
+      return jsonResponse({ code: 0, data: { available_balance: 12 } })
+    },
+  })
+  await host.service.getState(true)
+  assert.ok(authHeaders.length > 0, 'request is issued')
+  assert.deepEqual([...new Set(authHeaders)], ['Bearer owner-kimi-secret'], 'uses owner apiKeyEnv, never default MOONSHOT_API_KEY')
+})
+
+test('Agent Plan bucket capacity rule: only numeric quota <= 0 skips; null/blank capacity keeps a valid Percent', () => {
+  const parseBucket = (bucket: unknown) => {
+    try {
+      return volcengine.parse({ Result: { AFPFiveHour: bucket } }, 'coding-plan', { mode: 'coding-plan', apiKey: 'ak', secret: 'sk', variant: 'agent' }).windows
+    } catch (error) {
+      if (error instanceof SourceError && error.kind === 'parse') return []
+      throw error
+    }
+  }
+
+  assert.equal(parseBucket({ Quota: '0', Percent: 40 }).length, 0, 'string "0" is explicit zero')
+  assert.equal(parseBucket({ Quota: 0, Percent: 40 }).length, 0, 'number 0 is explicit zero')
+  assert.equal(parseBucket({ Quota: -1, Percent: 40 }).length, 0, 'numeric negative capacity is skipped')
+  for (const q of [null, '', '   ', undefined]) {
+    const ws = parseBucket(q === undefined ? { Percent: 40 } : { Quota: q, Percent: 40 })
+    assert.equal(ws.length, 1, `capacity ${String(q)} must not discard valid Percent`)
+    assert.equal(ws[0]?.usedPercent, 40)
+  }
+  assert.equal(parseBucket({ Quota: 100, Used: -5 }).length, 0, 'negative Used without Percent is rejected')
 })

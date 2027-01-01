@@ -244,15 +244,18 @@ function parseCodingPlanWindows(result: Record<string, unknown>): QuotaWindow[] 
 function parseAgentBucket(value: unknown): Omit<QuotaWindow, 'id'> | undefined {
   const bucket = asRecord(value)
   if (bucket === undefined) return undefined
+  // Only an explicit numeric quota <= 0 marks a tier as absent. Missing, null,
+  // blank or non-numeric capacity values never discard a valid Percent.
+  const rawCapacity = bucket.Quota ?? bucket.Total
+  const limit = toFiniteNumber(rawCapacity)
+  if (limit !== undefined && limit <= 0) return undefined
   let usedPercent: number | undefined
   const percent = toFiniteNumber(bucket.Percent)
   if (percent !== undefined && percent >= 0) {
     usedPercent = clampPercent(percent)
   } else {
     const used = toFiniteNumber(bucket.Used)
-    const limit = toFiniteNumber(bucket.Quota) ?? toFiniteNumber(bucket.Total)
-    // Quota <= 0 means this tier is not on the plan; never report a fake 100% or divide by zero.
-    if (used === undefined || limit === undefined || limit <= 0) return undefined
+    if (used === undefined || used < 0 || limit === undefined) return undefined
     usedPercent = clampPercent((used / limit) * 100)
   }
   const resetsAt = normalizeResetAt(bucket.ResetTime) ?? normalizeResetAt(bucket.ResetTimestamp)

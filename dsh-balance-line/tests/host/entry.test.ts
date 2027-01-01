@@ -6,6 +6,8 @@ import type { FetchLike } from '../../src/host/read.ts'
 import { TYPERT } from '../../src/host/typert.ts'
 import type { VolatileLike } from '../../src/host/settings.ts'
 import { snapshotBySource } from '../support/instance-keys.ts'
+import { resolveProvider } from '../../src/shared/providers.ts'
+import { normalizeConfig } from '../../src/shared/config.ts'
 
 const BALANCE_BODY = { is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '66.28' }] }
 
@@ -294,6 +296,65 @@ test('a custom-origin owner with a missing key cannot borrow another provider or
   }
 })
 
+test('automatic credentials require an independently known matching origin, including when a query address is pinned', async () => {
+  for (const [baseURL, apiKeyRef, expected] of [
+    [undefined, undefined, undefined],
+    ['broken', undefined, undefined],
+    ['https://api.deepseek.com/v1', undefined, undefined],
+    ['https://custom.example/v1', undefined, 'OWNER_KEY'],
+    [undefined, 'BOUND_KEY', 'BOUND_KEY'],
+  ] as const) {
+    const host = contextStub({ settings: {
+      'balance-line': { providers: { deepseek: { mode: 'api', baseUrl: 'https://custom.example', apiKeyRef } } },
+      'llm-pi-ai': { providers: { deepseek: { baseURL, apiKeyEnv: 'OWNER_KEY' } } },
+    }, credentials: { OWNER_KEY: 'mock-owner', BOUND_KEY: 'mock-bound', DEEPSEEK_API_KEY: 'mock-default' } })
+    const headers: string[] = []
+    const service = createBalanceLine(host.ctx, deps(host, { fetch: async (_url, init) => {
+      headers.push(init.headers.authorization!)
+      return new Response(JSON.stringify(BALANCE_BODY))
+    } }))
+    const state = await service.getState(false)
+    const description = Object.values((await service.describeCredentials()).credentials)[0]!
+    assert.deepEqual(headers, expected ? [expected === 'OWNER_KEY' ? 'Bearer mock-owner' : 'Bearer mock-bound'] : [])
+    assert.equal(description.ref, expected)
+    assert.equal(description.configured, Boolean(expected))
+    assert.equal(Object.values(state.snapshots)[0]?.error?.kind, expected ? undefined : 'config')
+    host.dispose()
+  }
+})
+
+test('native DeepSeek and pi-ai account identity is independent of route order and shared only for the same credential', async () => {
+  for (const order of [['deepseek-official', 'other'], ['other', 'deepseek-official']]) {
+    for (const otherRef of ['DEEPSEEK_API_KEY', 'TEAM_KEY']) {
+      const settings = { order, providers: { 'deepseek-official': {}, other: {} } }
+      const host = contextStub({ settings: {
+        'balance-line': settings,
+        'llm-deepseek-api-key': { apiKeyEnv: 'TEAM_KEY' },
+        'llm-pi-ai': { providers: { other: { baseURL: 'https://api.deepseek.com/v1', apiKeyEnv: otherRef } } },
+      }, credentials: { TEAM_KEY: 'mock-team', DEEPSEEK_API_KEY: 'mock-personal' } })
+      const headers: string[] = []
+      const service = createBalanceLine(host.ctx, deps(host, { fetch: async (_url, init) => {
+        headers.push(init.headers.authorization!)
+        const total_balance = init.headers.authorization === 'Bearer mock-team' ? 20 : 70
+        return new Response(JSON.stringify({ balance_infos: [{ currency: 'CNY', total_balance }] }))
+      } }))
+      const state = await service.getState(false)
+      const report = await service.describeCredentials()
+      assert.equal(headers.length, otherRef === 'TEAM_KEY' ? 1 : 2)
+      for (const provider of order) {
+        const key = resolveProvider({ provider, config: normalizeConfig(settings), catalog: state.sources,
+          endpointHint: state.endpointHints?.[provider], ownerKeyEnv: state.keyEnvs?.[provider] }).key!
+        const expected = provider === 'other' ? otherRef : 'TEAM_KEY'
+        assert.equal(state.keyEnvs?.[provider], expected)
+        assert.equal(report.credentials[key]?.ref, expected)
+        assert.equal(state.snapshots[key]?.balances[0]?.amount, expected === 'TEAM_KEY' ? 20 : 70)
+      }
+      assert.doesNotMatch(JSON.stringify(state), /mock-team|mock-personal/)
+      host.dispose()
+    }
+  }
+})
+
 test('explicit provider credential refs remain valid at custom origins', async () => {
   const host = contextStub({ settings: { 'balance-line': {
     providers: { deepseek: { mode: 'api', baseUrl: 'https://custom.example', apiKeyRef: 'EXPLICIT_KEY' } },
@@ -453,7 +514,12 @@ test('changing the DSH-declared credential ref invalidates an in-flight account 
   release?.()
   const state = await pending
 
-  assert.deepEqual(state.snapshots['deepseek:api']?.balances, [{ amount: 22, currency: 'CNY' }])
+  const provider = 'deepseek-official'
+  assert.equal(state.keyEnvs?.[provider], 'SECOND_KEY')
+  const key = resolveProvider({ provider, catalog: state.sources, config: normalizeConfig(CONFIGURED['balance-line']),
+    ownerKeyEnv: state.keyEnvs?.[provider] }).key!
+  assert.deepEqual(Object.keys(state.snapshots), [key])
+  assert.deepEqual(state.snapshots[key]?.balances, [{ amount: 22, currency: 'CNY' }])
 })
 
 test('disposing the plugin prevents a superseded response from starting another account request', async () => {
@@ -654,7 +720,9 @@ test('the provider-configured apiKeyEnv is probed before the built-in ref', asyn
 
   const report = await service.describeCredentials()
 
-  assert.equal(report.credentials['deepseek:api']?.ref, 'TEAM_KEY')
+  const key = resolveProvider({ provider: 'deepseek-official', config: normalizeConfig(CONFIGURED['balance-line']),
+    catalog: (await service.getState()).sources, ownerKeyEnv: 'TEAM_KEY' }).key!
+  assert.equal(report.credentials[key]?.ref, 'TEAM_KEY')
 })
 
 test('a finished turn schedules a refresh, and the idle timer keeps polling', async () => {

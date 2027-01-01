@@ -4,6 +4,7 @@ import type { UsageMode } from '../shared/types.ts'
 import { toSourceCatalog } from './catalog.ts'
 
 const CATALOG = toSourceCatalog()
+const NATIVE_DEEPSEEK_IDS = ['deepseek', 'deepseek-official']
 
 /**
  * Inputs for deriving credential refs from the DSH provider configuration.
@@ -43,32 +44,52 @@ export function providerCredentialRefs(input: ProviderCredentialRefsInput): stri
     if (input.mode !== undefined && resolution.mode !== input.mode) return []
     if (input.baseUrl !== undefined) {
       const targetOrigin = originOf(input.baseUrl)
-      // A profile that omits `baseURL` uses its built-in default endpoint, which is
-      // the target origin when it resolves here — do not treat it as a mismatch.
-      const declaredOrigin = originOf(baseUrl) ?? targetOrigin
+      // Without an explicit profile baseURL, use the default origin of the ALREADY
+      // resolved mode (not a fresh auto-mode lookup, which would mismatch on overrides).
+      const sourceEntry = CATALOG.find(entry => entry.id === input.sourceId)
+      const declaredOrigin = profile.baseURL === undefined
+        ? originOf(sourceEntry?.defaultBaseUrl[resolution.mode])
+        : originOf(baseUrl)
       if (targetOrigin === undefined || declaredOrigin === undefined || targetOrigin !== declaredOrigin) return []
     }
     ref = profile.apiKeyEnv
-  } else if (input.sourceId === 'deepseek' && ['deepseek', 'deepseek-official'].includes(input.provider)) {
+  } else if (input.sourceId === 'deepseek' && NATIVE_DEEPSEEK_IDS.includes(input.provider)) {
     // The native DeepSeek plugin owns these ids, not every DeepSeek-like relay.
-    if (input.baseUrl !== undefined && originOf(input.baseUrl) !== 'https://api.deepseek.com') return []
-    ref = asRecord(input.deepseekSettings)?.apiKeyEnv
+    // Compare against the native section's own baseURL (which may point at a proxy),
+    // never blindly against the public api.deepseek.com origin.
+    const settings = asRecord(input.deepseekSettings)
+    const declaredBase = typeof settings?.baseURL === 'string' && settings.baseURL.trim() !== '' ? settings.baseURL : 'https://api.deepseek.com'
+    const declaredOrigin = originOf(declaredBase) ?? 'https://api.deepseek.com'
+    if (input.baseUrl !== undefined && originOf(input.baseUrl) !== declaredOrigin) return []
+    ref = settings?.apiKeyEnv
   }
   return typeof ref === 'string' && ref.trim() !== '' ? [ref.trim()] : []
 }
 
 /**
- * The `apiKeyEnv` ref names each DSH provider declares (names only, never values).
- * Shared with the browser over RPC so both halves compute the same instance key.
+ * Bind the owner ref before deduplication. The very same names determine target
+ * identity, credential lookup, and the browser's snapshot key.
  */
-export function providerKeyEnvs(piAiSettings: unknown): Record<string, string> {
+export function providerKeyEnvs(
+  piAiSettings: unknown,
+  deepseekSettings?: unknown,
+  config: BalanceLineConfig = DEFAULT_CONFIG,
+): Record<string, string> {
   const providers = asRecord(asRecord(piAiSettings)?.providers)
   const result: Record<string, string> = {}
-  if (providers === undefined) return result
-  for (const [providerId, raw] of Object.entries(providers)) {
-    if (providerId === '__proto__' || providerId === 'constructor' || providerId === 'prototype') continue
-    const ref = asRecord(raw)?.apiKeyEnv
-    if (typeof ref === 'string' && ref.trim() !== '') result[providerId] = ref.trim()
+  const hints = providerEndpointHints(piAiSettings, deepseekSettings)
+  const owners = new Set([...Object.keys(providers ?? {}), ...NATIVE_DEEPSEEK_IDS])
+  for (const provider of owners) {
+    if (provider === '__proto__' || provider === 'constructor' || provider === 'prototype') continue
+    const route = resolveProvider({ provider, config, catalog: CATALOG, endpointHint: hints[provider] })
+    if (route.mode === null || route.sourceId === null) continue
+    const source = CATALOG.find(entry => entry.id === route.sourceId)
+    if (source === undefined || source.secretCredentialRefs?.[route.mode]?.length) continue
+    const baseUrl = source.fixedBaseUrl ? source.defaultBaseUrl[route.mode] : route.baseUrl ?? source.defaultBaseUrl[route.mode]
+    const [ref] = providerCredentialRefs({
+      provider, sourceId: route.sourceId, mode: route.mode, baseUrl, config, piAiSettings, deepseekSettings,
+    })
+    if (ref !== undefined) result[provider] = ref
   }
   return result
 }
@@ -78,17 +99,27 @@ export function providerKeyEnvs(piAiSettings: unknown): Record<string, string> {
  * `baseURL`). Its origin also supplies the account request endpoint, and a
  * sanitized origin is shared with the browser for consistent resolution.
  */
-export function providerEndpointHints(piAiSettings: unknown): Record<string, string> {
+export function providerEndpointHints(piAiSettings: unknown, deepseekSettings?: unknown): Record<string, string> {
   const providers = asRecord(asRecord(piAiSettings)?.providers)
   const hints: Record<string, string> = {}
-  if (providers === undefined) return hints
-
-  for (const [providerId, raw] of Object.entries(providers)) {
-    const profile = asRecord(raw)
-    const baseUrl = profile === undefined ? undefined : profile.baseURL
-    if (typeof baseUrl !== 'string') continue
-    const trimmed = baseUrl.trim()
-    if (trimmed !== '') hints[providerId] = trimmed
+  if (providers !== undefined) {
+    for (const [providerId, raw] of Object.entries(providers)) {
+      const profile = asRecord(raw)
+      const baseUrl = profile === undefined ? undefined : profile.baseURL
+      if (typeof baseUrl !== 'string') continue
+      const trimmed = baseUrl.trim()
+      if (trimmed !== '') hints[providerId] = trimmed
+    }
+  }
+  // Native llm-deepseek profiles may carry their own baseURL (e.g. a proxy); include
+  // it in the shared hints when pi-ai does not own that id so Host and Client see it.
+  const dsSettings = asRecord(deepseekSettings)
+  const dsBase = typeof dsSettings?.baseURL === 'string' ? dsSettings.baseURL.trim() : ''
+  if (dsBase !== '' && originOf(dsBase) !== undefined) {
+    for (const id of NATIVE_DEEPSEEK_IDS) {
+      if (providers !== undefined && asRecord(providers[id]) !== undefined) continue
+      hints[id] = dsBase
+    }
   }
   return hints
 }

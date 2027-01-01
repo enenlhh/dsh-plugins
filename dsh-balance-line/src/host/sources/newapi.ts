@@ -1,4 +1,5 @@
 import type { UsageMode, UsageReading } from '../../shared/types.ts'
+import { newApiSiteBase } from '../../shared/providers.ts'
 import { SourceError, type RequestInput, type UsageRequest, type UsageSource } from './types.ts'
 
 /**
@@ -58,22 +59,12 @@ function siteBase(baseUrl: string | undefined): string {
   if (baseUrl === undefined || baseUrl.trim() === '') {
     throw new SourceError('config', 'New API requires the endpoint of your instance')
   }
-  let url: URL
-  try {
-    url = new URL(baseUrl.trim())
-  } catch {
-    throw new SourceError('config', 'Invalid New API endpoint URL')
-  }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    throw new SourceError('config', 'New API endpoint must use HTTP(S)')
-  }
-  if (url.hostname.replace(/\.$/, '') === 'api.openai.com') {
+  const base = newApiSiteBase(baseUrl)
+  if (base === undefined) throw new SourceError('config', 'Invalid New API endpoint URL')
+  if (new URL(base).hostname.replace(/\.$/, '') === 'api.openai.com') {
     throw new SourceError('config', 'Official OpenAI endpoints are not a New API source')
   }
-  // Rebuild from origin + normalized pathname only: drops userinfo, query, and hash
-  // so pasted console URLs like `.../v1?tab=1#/console` cannot misroute the path.
-  const path = url.pathname.replace(/\/+$/, '').replace(/\/v1$/i, '')
-  return `${url.origin}${path}`
+  return base
 }
 
 /**
