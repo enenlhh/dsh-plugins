@@ -88,7 +88,7 @@ export const CONTRIBUTION: ContributionLike = {
       invocation: { kind: 'direct' },
       parameters: [
         { name: 'sessionId', wire: 'sessionId', source: 'json', codec: stringSessionId },
-        { name: 'minGeneration', wire: 'minGeneration', source: 'json', codec: numberCodec('MinGeneration') },
+        { name: 'turn', wire: 'turn', source: 'json', codec: numberCodec('Turn') },
         { name: 'maxWaitMs', wire: 'maxWaitMs', source: 'json', codec: numberCodec('MaxWaitMs') },
       ],
       result: strictResult('SummaryEntry'),

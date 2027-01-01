@@ -1,203 +1,246 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 
-import { DEFAULT_SUMMARY_PROMPT_EN, DEFAULT_SUMMARY_PROMPT_ZH, SummaryEngine, lastAssistantText, type HostContextLike, type SessionLike } from '../../src/host/summary.ts'
+import { DEFAULT_SUMMARY_PROMPT_EN, DEFAULT_SUMMARY_PROMPT_ZH, type HostContextLike, type LlmRuntimeLike } from '../../src/host/summary.ts'
+import { TYPERT, type NotifierStateService } from '../../src/host/typert.ts'
 import { apply } from '../../src/index.ts'
 
-interface HarnessOptions {
-  config?: unknown
-  llm?: unknown
-  /** When set, the fake stream ends with a terminal error finish. */
-  llmError?: string
-}
+const model = { provider: 'mock-provider', model: 'mock-model' }
+const defaults = { bodyMode: 'llm-summary', summaryModel: model }
+type Request = Parameters<LlmRuntimeLike['stream']>[0]
 
-function harness(options: HarnessOptions = {}) {
-  const handlers = new Map<string, Array<(...args: unknown[]) => void>>()
-  const provided = new Map<string, unknown>()
-  const llmCalls: Array<{ provider: string; model: string; system?: string; source: string }> = []
-  const llmText = options.llm instanceof Object && 'text' in options.llm ? String(options.llm.text) : '摘要内容'
-  const llm: unknown = options.llm === undefined ? undefined : {
-    stream(request: { provider: string; model: string; system?: string; messages: ReadonlyArray<{ content: ReadonlyArray<{ text: string }> }> }) {
-      llmCalls.push({ provider: request.provider, model: request.model, system: request.system, source: request.messages[0]!.content[0]!.text })
+function harness(overrides: Record<string, unknown> = {}, implementation?: LlmRuntimeLike | null) {
+  const handlers = new Map<string, (...args: unknown[]) => void>()
+  const calls: Request[] = []
+  let service!: NotifierStateService
+  let config = { ...defaults, ...overrides }
+  let dispose = () => {}
+  const llm: LlmRuntimeLike = {
+    stream(request) {
+      calls.push(request)
+      if (implementation) return implementation.stream(request)
       return (async function* () {
-        yield { type: 'text-delta', text: llmText }
-        yield { type: 'finish', reason: options.llmError === undefined ? { kind: 'stop' } : { kind: 'error', failure: { message: options.llmError } } }
+        yield { type: 'text-delta', text: '摘要内容' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
       })()
     },
   }
   const ctx: HostContextLike = {
-    on: (event, handler) => {
-      const list = handlers.get(event) ?? []
-      list.push(handler)
-      handlers.set(event, list)
-      return () => {}
+    on(event, handler) { handlers.set(event, handler); return () => handlers.delete(event) },
+    get: name => name === 'llm' && implementation !== null ? llm : undefined,
+    provide(name, value) {
+      assert.equal(name, 'notifierState')
+      service = value as NotifierStateService
     },
-    get: name => (name === 'llm' ? llm : undefined),
-    provide: (name, value) => { provided.set(name, value) },
+    effect(callback) { dispose = callback() },
   }
-  let nowMs = 0
-  const engine = new SummaryEngine(ctx, { get: () => options.config }, () => nowMs)
+  apply(ctx, { get: () => config })
+  const event = (type: string, data: unknown, id = 's1') => handlers.get('session/event')?.({ id }, { type, data })
+  const reply = (turn: number, text: string, id = 's1') => event('assistant/message', {
+    turn, message: { role: 'assistant', content: [{ type: 'reasoning', text: 'private' }, { type: 'text', text }] },
+  }, id)
+  const finish = (turn: number, reason = 'completed', id = 's1') =>
+    event('turn/end', { turn, reason: { kind: reason } }, id)
   return {
-    engine, provided, llmCalls,
-    advance(ms: number): void { nowMs += ms },
-    fireTurnEnd(session: SessionLike): void {
-      for (const handler of handlers.get('session/event') ?? []) handler(session, { type: 'turn/end' })
+    service, calls, reply, finish, dispose: () => dispose(),
+    configure(change: Record<string, unknown>) {
+      config = { ...config, ...change }
+      handlers.get('loader/volatile-update')?.()
     },
   }
 }
 
-function sessionWithReply(text: string): SessionLike {
-  return {
-    id: 's1',
-    deriveMessages: () => [
-      { role: 'user', content: [{ type: 'text', text: '帮我改一下' }] },
-      { role: 'assistant', content: [{ type: 'text', text }] },
-    ],
+test('the gateway returns an encoded string for setLocale and exact turn for a summary', async () => {
+  const h = harness()
+  const encode = (name: string, value: unknown) =>
+    TYPERT.invocations.find(entry => entry.method === name)!.result.encode(value)
+  assert.equal(encode('setLocale', await h.service.setLocale('en')), 'en')
+  h.reply(17, 'English input')
+  h.finish(17)
+  const entry = await h.service.getSummary('s1', 17, 1000)
+  assert.deepEqual(encode('getSummary', entry), entry)
+  assert.equal(entry.turn, 17)
+  assert.equal(h.calls[0]?.system, DEFAULT_SUMMARY_PROMPT_EN)
+})
+
+test('the model runs only on demand and sees the last visible text from the requested turn', async () => {
+  const h = harness()
+  h.reply(7, 'initial text')
+  h.reply(7, 'x'.repeat(5000))
+  h.finish(7)
+  assert.equal(h.calls.length, 0)
+  assert.equal((await h.service.getSummary('other', 7, 100)).text, '')
+  assert.equal((await h.service.getSummary('s1', 6, 100)).text, '')
+  assert.equal(h.calls.length, 0)
+  const result = await h.service.getSummary('s1', 7, 1000)
+  assert.equal(result.text, '摘要内容')
+  assert.deepEqual(await h.service.getSummary('s1', 7, 0), result)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.calls[0]?.provider, model.provider)
+  assert.equal(h.calls[0]?.model, model.model)
+  assert.equal(h.calls[0]?.system, DEFAULT_SUMMARY_PROMPT_ZH)
+  assert.equal(h.calls[0]?.messages[0]?.content[0]?.text, 'x'.repeat(4000))
+})
+
+test('custom prompt overrides locale', async () => {
+  const h = harness({ summaryPrompt: '自定义系统提示' })
+  h.reply(1, '本文')
+  h.finish(1)
+  await h.service.getSummary('s1', 1, 100)
+  assert.equal(h.calls[0]?.system, '自定义系统提示')
+})
+
+test('master switch, mode, model and the corresponding completion event gate every call', async () => {
+  for (const [option, reason] of [
+    [{ enabled: false }, 'completed'],
+    [{ bodyMode: 'reply-preview' }, 'completed'],
+    [{ summaryModel: undefined }, 'completed'],
+    [{ events: { completed: false } }, 'completed'],
+    [{ events: { failed: false } }, 'error'],
+    [{ events: { completed: false, failed: false } }, 'error'],
+  ] as const) {
+    for (const changeAfterEnd of [false, true]) {
+      const h = harness(changeAfterEnd ? {} : option)
+      h.reply(3, 'ignored')
+      h.finish(3, reason)
+      if (changeAfterEnd) h.configure(option)
+      assert.equal((await h.service.getSummary('s1', 3, 100)).text, '')
+      assert.equal(h.calls.length, 0)
+    }
   }
-}
-
-test('lastAssistantText returns the newest assistant text', () => {
-  assert.equal(lastAssistantText(sessionWithReply('最终回复')), '最终回复')
-  assert.equal(lastAssistantText({ id: 's', deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'x' }] }] }), '')
 })
 
-test('llm-summary mode summarizes the settled reply and serves it over the service', async () => {
-  const h = harness({ config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } }, llm: {} })
-  h.fireTurnEnd(sessionWithReply('一段很长的最终回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(h.llmCalls.length, 1)
-  assert.deepEqual(h.llmCalls[0]!.provider, 'zai')
-  assert.deepEqual(h.llmCalls[0]!.model, 'glm-4.7')
-  assert.equal(h.llmCalls[0]!.system, DEFAULT_SUMMARY_PROMPT_ZH, 'default language is Chinese')
-  assert.notEqual(h.llmCalls[0]!.system, DEFAULT_SUMMARY_PROMPT_EN)
-  const entry = await h.engine.getSummary('s1', 0, 0)
-  assert.equal(entry.text, '摘要内容')
-  assert.equal(entry.generation, 1)
+test('a configured failure event can use its own text with successful completions disabled', async () => {
+  const h = harness({ events: { completed: false, failed: true } })
+  h.reply(2, 'failure')
+  h.finish(2, 'error')
+  assert.equal((await h.service.getSummary('s1', 2, 100)).text, '摘要内容')
 })
 
-test('setLocale switches the built-in prompt language for new summaries', async () => {
-  const h = harness({ config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } }, llm: {} })
-  h.engine.setLocale('en')
-  h.fireTurnEnd(sessionWithReply('The refactor is done'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(h.llmCalls[0]!.system, DEFAULT_SUMMARY_PROMPT_EN)
+test('unclaimed reply text expires and cannot be reused after a model switch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = harness()
+  h.reply(1, 'source')
+  h.finish(1)
+  t.mock.timers.tick(60_000)
+  assert.equal((await h.service.getSummary('s1', 1, 1000)).text, '')
+  h.reply(2, 'source')
+  h.finish(2)
+  h.configure({ summaryModel: { provider: 'new', model: 'new' } })
+  assert.equal((await h.service.getSummary('s1', 2, 100)).text, '')
+  assert.equal(h.calls.length, 0)
 })
 
-test('a custom summary prompt replaces the built-in system prompt', async () => {
-  const h = harness({
-    config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' }, summaryPrompt: '自定义系统提示' },
-    llm: {},
-  })
-  h.fireTurnEnd(sessionWithReply('最终回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(h.llmCalls[0]!.system, '自定义系统提示')
+test('a failed turn with no reply never submits text from an earlier turn', async () => {
+  const h = harness()
+  h.reply(1, 'old')
+  h.finish(1)
+  h.finish(2, 'error')
+  assert.equal((await h.service.getSummary('s1', 2, 100)).text, '')
+  assert.equal(h.calls.length, 0)
 })
 
-test('apply provides the gateway service under the notifierState key', () => {
-  const handlers = new Map<string, Array<(...args: unknown[]) => void>>()
-  const provided = new Map<string, unknown>()
-  const ctx: HostContextLike = {
-    on: (event, handler) => {
-      const list = handlers.get(event) ?? []
-      list.push(handler)
-      handlers.set(event, list)
-      return () => {}
-    },
-    get: () => undefined,
-    provide: (name, value) => { provided.set(name, value) },
+test('missing model service and failed stream return empty text for the exact turn', async () => {
+  const broken: LlmRuntimeLike = { async *stream() {
+    yield { type: 'text-delta', text: 'partial' }
+    yield { type: 'finish', reason: { kind: 'error' } }
+  } }
+  for (const llm of [null, broken]) {
+    const h = harness({}, llm)
+    h.reply(1, 'source')
+    h.finish(1)
+    assert.equal((await h.service.getSummary('s1', 1, 100)).text, '')
   }
-  apply(ctx)
-  assert.ok(provided.has('notifierState'), 'the gateway service must be provided')
-  const service = provided.get('notifierState') as {
-    getSummary(sessionId: string, minGeneration: number, maxWaitMs: number): Promise<{ text: string; generation: number }>
+})
+
+test('requests for the same turn share work, and a late first result cannot satisfy the next notification', async () => {
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  const h = harness({}, { async *stream(request) {
+    const source = request.messages[0]!.content[0]!.text
+    if (source === 'A') await blocked
+    yield { type: 'text-delta', text: source }
+  } })
+  h.reply(1, 'A')
+  h.finish(1)
+  const first = h.service.getSummary('s1', 1, 1000)
+  const duplicate = h.service.getSummary('s1', 1, 1000)
+  await setImmediate()
+  assert.equal(h.calls.length, 1)
+  h.reply(2, 'B')
+  h.finish(2)
+  const second = await h.service.getSummary('s1', 2, 1000)
+  assert.equal(second.text, 'B')
+  release()
+  await Promise.all([first, duplicate])
+  assert.deepEqual(await h.service.getSummary('s1', 2, 0), second)
+  assert.equal((await h.service.getSummary('s1', 1, 1000)).text, 'A', 'turn 1 lookup returns its own result and never turn 2 text')
+  assert.equal(h.calls.length, 2)
+})
+
+test('a failed summary never blocks a subsequent request', async () => {
+  const h = harness({}, { async *stream(request) {
+    if (request.messages[0]!.content[0]!.text === 'A') throw new Error('test failure')
+    yield { type: 'text-delta', text: 'B' }
+  } })
+  h.reply(1, 'A')
+  h.finish(1)
+  assert.equal((await h.service.getSummary('s1', 1, 100)).text, '')
+  h.reply(2, 'B')
+  h.finish(2)
+  assert.equal((await h.service.getSummary('s1', 2, 100)).text, 'B')
+})
+
+test('a hung stream is bounded and aborted on timeout, configuration change or disposal', async () => {
+  for (const reason of ['timeout', 'muted', 'disposed']) {
+    const h = harness({}, { async *stream() {
+      await new Promise<void>(() => {})
+      yield { type: 'text-delta', text: 'late' }
+    } })
+    h.reply(3, 'source')
+    h.finish(3)
+    const result = h.service.getSummary('s1', 3, reason === 'timeout' ? 10 : 1000)
+    await setImmediate()
+    if (reason === 'muted') h.configure({ enabled: false })
+    if (reason === 'disposed') h.dispose()
+    assert.equal((await result).text, '')
+    assert.equal(h.calls[0]?.signal?.aborted, true)
+    assert.equal((await h.service.getSummary('s1', 3, 0)).text, '')
   }
-  return service.getSummary('missing', 0, 0).then(entry => {
-    assert.equal(entry.text, '', 'an unknown session yields an empty summary')
-    assert.equal(entry.generation, 0)
-  })
 })
 
-test('other body modes never call the model', async () => {
-  const h = harness({ config: { bodyMode: 'reply-preview' }, llm: {} })
-  h.fireTurnEnd(sessionWithReply('最终回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(h.llmCalls, [])
-  assert.equal((await h.engine.getSummary('s1', 0, 0)).text, '')
+test('back-to-back turns keep each completed turn summary available independently', async () => {
+  const h = harness({}, { async *stream(request) {
+    yield { type: 'text-delta', text: 'sum:' + request.messages[0]!.content[0]!.text }
+  } })
+  h.reply(1, 'A')
+  h.finish(1)
+  // Turn 2 starts and streams before the 800ms-debounced notification requests turn 1's summary.
+  h.reply(2, 'B')
+  const t1 = await h.service.getSummary('s1', 1, 500)
+  assert.equal(t1.text, 'sum:A', 'turn 1 summary survives turn 2 start/messages')
+  h.finish(2)
+  const t2 = await h.service.getSummary('s1', 2, 500)
+  assert.equal(t2.text, 'sum:B')
+  assert.equal((await h.service.getSummary('s1', 1, 0)).text, 'sum:A', 'turn 1 cached result is not overwritten by turn 2')
 })
 
-test('llm-summary without a configured model stays silent', async () => {
-  const h = harness({ config: { bodyMode: 'llm-summary' }, llm: {} })
-  h.fireTurnEnd(sessionWithReply('最终回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(h.llmCalls, [])
-})
-
-test('a missing llm service degrades silently', async () => {
-  const h = harness({ config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } } })
-  h.fireTurnEnd(sessionWithReply('最终回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal((await h.engine.getSummary('s1', 0, 0)).text, '')
-})
-
-test('a failed stream leaves no summary behind', async () => {
-  const h = harness({
-    config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } },
-    llm: {},
-    llmError: '上游 502',
-  })
-  h.fireTurnEnd(sessionWithReply('最终回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(h.llmCalls.length, 1, 'the stream was attempted')
-  assert.equal((await h.engine.getSummary('s1', 0, 0)).text, '', 'a failed stream must not store a summary')
-})
-
-test('a second settled turn bumps the generation and refreshes the summary', async () => {
-  const h = harness({ config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } }, llm: {} })
-  h.fireTurnEnd(sessionWithReply('第一轮回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  h.fireTurnEnd(sessionWithReply('第二轮的最新回复'))
-  await new Promise(resolve => setImmediate(resolve))
-  const entry = await h.engine.getSummary('s1', 0, 0)
-  assert.equal(entry.generation, 2, 'each stored summary bumps the generation')
-})
-
-test('getSummary waits for a fresher generation within its wait budget', async () => {
-  const h = harness({ config: { bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } }, llm: {} })
-  const peek = await h.engine.getSummary('s1', 0, 0)
-  assert.equal(peek.generation, 0)
-  const waited = h.engine.getSummary('s1', 1, 8_000)
-  h.advance(200)
-  h.fireTurnEnd(sessionWithReply('第一轮回复'))
-  const entry = await waited
-  assert.equal(entry.generation, 1)
-  assert.equal(entry.text, '摘要内容')
-})
-
-test('a stale wait returns the newest entry with its own generation', async () => {
-  // Real clock: the poll deadline must actually elapse (the fake clock never moves).
-  const handlers = new Map<string, Array<(...args: unknown[]) => void>>()
-  const ctx: HostContextLike = {
-    on: (event, handler) => {
-      const list = handlers.get(event) ?? []
-      list.push(handler)
-      handlers.set(event, list)
-      return () => {}
-    },
-    get: name => (name === 'llm' ? {
-      stream() {
-        return (async function* () {
-          yield { type: 'text-delta', text: '摘要内容' }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-        })()
-      },
-    } : undefined),
-    provide: () => {},
-  }
-  const engine = new SummaryEngine(ctx, { get: () => ({ bodyMode: 'llm-summary', summaryModel: { provider: 'zai', model: 'glm-4.7' } }) })
-  engine // install the session/event handler
-  for (const handler of handlers.get('session/event') ?? []) handler(sessionWithReply('第一轮回复'), { type: 'turn/end' })
-  await new Promise(resolve => setImmediate(resolve))
-  const stale = await engine.getSummary('s1', 5, 120)
-  assert.equal(stale.generation, 1)
-  assert.equal(stale.text, '摘要内容')
+test('a timed-out or failed attempt for the same turn is not cached permanently and can retry', async () => {
+  let failFirst = true
+  const h = harness({}, { async *stream(request) {
+    if (failFirst) throw new Error('transient model error')
+    yield { type: 'text-delta', text: 'retry-ok:' + request.messages[0]!.content[0]!.text }
+  } })
+  h.reply(1, 'A')
+  h.finish(1)
+  const first = await h.service.getSummary('s1', 1, 500)
+  assert.equal(first.text, '')
+  failFirst = false
+  const second = await h.service.getSummary('s1', 1, 500)
+  assert.equal(second.text, 'retry-ok:A', 'same turn can retry after a failed attempt')
+  assert.equal(h.calls.length, 2, 'second call invokes the model again')
+  const third = await h.service.getSummary('s1', 1, 500)
+  assert.equal(third.text, 'retry-ok:A')
+  assert.equal(h.calls.length, 2, 'successful result is cached')
 })

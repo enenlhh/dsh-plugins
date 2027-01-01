@@ -1,8 +1,8 @@
 import { z } from 'zod'
+import type { SummaryEntry } from '../shared/rpc.ts'
 
 /**
- * The host half of the plugin's Typert RPC contract: one endpoint,
- * `notifierState/getSummary`, the client fetches an AI summary from.
+ * The host half of the plugin's Typert RPC contract for locale and summaries.
  *
  * Three requirements here are load-bearing (mirrors `dsh-balance-line`):
  *  - the module must export a NAMED `TYPERT`, and `package.json` must expose it
@@ -40,7 +40,7 @@ const summaryEntrySchema = z.object({
   sessionId: z.string(),
   text: z.string(),
   at: z.number(),
-  generation: z.number(),
+  turn: z.number().int().positive(),
 })
 
 export const TYPERT = {
@@ -79,10 +79,10 @@ export const TYPERT = {
           codec: strictCodec('SessionId', z.string()),
         },
         {
-          name: 'minGeneration',
-          wire: 'minGeneration',
+          name: 'turn',
+          wire: 'turn',
           source: 'json' as const,
-          codec: strictCodec('MinGeneration', z.number()),
+          codec: strictCodec('Turn', z.number().int().positive()),
         },
         {
           name: 'maxWaitMs',
@@ -98,13 +98,8 @@ export const TYPERT = {
 
 /** The service face the gateway dispatches `getSummary` against. */
 export interface NotifierStateService {
-  getSummary(sessionId: string, minGeneration: number, maxWaitMs: number): Promise<{
-    sessionId: string
-    text: string
-    at: number
-    generation: number
-  }>
-  setLocale(language: string): Promise<{ language: string }>
+  getSummary(sessionId: string, turn: number, maxWaitMs: number): Promise<SummaryEntry>
+  setLocale(language: string): Promise<string>
 }
 
 /**

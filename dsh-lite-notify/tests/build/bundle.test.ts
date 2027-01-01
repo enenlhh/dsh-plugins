@@ -115,11 +115,15 @@ test('the client contribution mirrors the host typert manifest', async () => {
   const client = await import('../../src/client/contribution.ts')
   const manifest = host.TYPERT as {
     package: string
-    invocations: ReadonlyArray<{ id: string; service: string; namespace: string; method: string }>
+    invocations: ReadonlyArray<{ id: string; service: string; namespace: string; method: string
+      parameters: ReadonlyArray<{ wire: string; codec: { typeSymbol: string } }>
+      result: { typeSymbol: string } }>
   }
   const contribution = client.CONTRIBUTION as {
     package: string
-    descriptors: ReadonlyArray<{ id: string; service: string; namespace: string; method: string; result: { typeSymbol: string } }>
+    descriptors: ReadonlyArray<{ id: string; service: string; namespace: string; method: string
+      parameters: ReadonlyArray<{ wire: string; codec: { typeSymbol: string } }>
+      result: { typeSymbol: string } }>
   }
   assert.equal(contribution.package, manifest.package)
   assert.equal(contribution.descriptors.length, manifest.invocations.length)
@@ -131,6 +135,9 @@ test('the client contribution mirrors the host typert manifest', async () => {
     assert.equal(descriptor.service, invocation.service)
     assert.equal(descriptor.namespace, invocation.namespace)
     assert.equal(descriptor.method, invocation.method)
+    assert.deepEqual(descriptor.parameters.map(p => [p.wire, p.codec.typeSymbol]),
+      invocation.parameters.map(p => [p.wire, p.codec.typeSymbol]))
+    assert.equal(descriptor.result.typeSymbol, invocation.result.typeSymbol)
     assert.ok(descriptor.result.typeSymbol.startsWith(`${manifest.package}#`), 'result typeSymbol must match the host face')
   }
   assert.equal(contribution.descriptors.length, manifest.invocations.length)

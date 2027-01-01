@@ -1,8 +1,7 @@
 import { z } from "zod";
 // src/host/typert.ts
 /**
-* The host half of the plugin's Typert RPC contract: one endpoint,
-* `notifierState/getSummary`, the client fetches an AI summary from.
+* The host half of the plugin's Typert RPC contract for locale and summaries.
 *
 * Three requirements here are load-bearing (mirrors `dsh-balance-line`):
 *  - the module must export a NAMED `TYPERT`, and `package.json` must expose it
@@ -28,7 +27,7 @@ const summaryEntrySchema = z.object({
 	sessionId: z.string(),
 	text: z.string(),
 	at: z.number(),
-	generation: z.number()
+	turn: z.number().int().positive()
 });
 const TYPERT = {
 	package: TYPERT_PACKAGE,
@@ -66,10 +65,10 @@ const TYPERT = {
 				codec: strictCodec("SessionId", z.string())
 			},
 			{
-				name: "minGeneration",
-				wire: "minGeneration",
+				name: "turn",
+				wire: "turn",
 				source: "json",
-				codec: strictCodec("MinGeneration", z.number())
+				codec: strictCodec("Turn", z.number().int().positive())
 			},
 			{
 				name: "maxWaitMs",

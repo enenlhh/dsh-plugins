@@ -37,6 +37,15 @@ export interface SessionStatusLike {
 /** Status facts indexed by Session identity. */
 export type SessionStatusSnapshotLike = ReadonlyMap<string, SessionStatusLike>
 
+/** Some DSH builds expose the reading record behind the status table. */
+export interface SessionStatusTableLike extends HostObservable<SessionStatusSnapshotLike> {
+  readonly reading?: {
+    readonly state?: HostObservable<{
+      readonly items: Readonly<Record<string, { readonly completedTurn: number }>>
+    }>
+  }
+}
+
 /** The list row slice the notifier reads for notification text. */
 export interface SessionSummaryLike {
   readonly id: string
@@ -66,7 +75,7 @@ export interface SessionsLike {
 
 /** The `uiSession` face the notifier reads. */
 export interface UiSessionLike {
-  readonly sessionStatus: HostObservable<SessionStatusSnapshotLike>
+  readonly sessionStatus: SessionStatusTableLike
 }
 
 /** The `uiWorkspace` face the notifier uses to open a session on notification click. */

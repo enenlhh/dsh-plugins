@@ -17,14 +17,14 @@ English summary is provided at the bottom of this file.
 | 任务失败 | 最新未读的回合以执行错误结束 | 高 | 开 |
 | 任务完成 | 回合结束且没人读过（含"人不在时完成"） | 低 | 开 |
 
-数据源是 DSH Web 客户端的 `uiSession:sessionStatus` 状态表（运行状态、最高优先级待交互、完成未读、失败标记），全部由官方 `dsh-client-ui-session-status` 提供，本插件不重复推导、不产生任何模型请求。
+数据源是 DSH Web 客户端的 `uiSession:sessionStatus` 状态表（运行状态、最高优先级待交互、完成未读、失败标记），全部由官方 `dsh-client-ui-session-status` 提供，会话名和回复预览都在本地处理。仅在启用 AI 总结且需要投递完成或失败的系统通知时，插件才会请求所选模型。
 
 ## 防打扰设计
 
 - **失焦才通知**（默认）：`document.visibilityState` + `window.hasFocus()` 判定；可在设置中改为"总是"。
 - **合并去重**：同一波事件只发一条通知，等待你的事件优先于完成事件。
 - **等待事件不丢**：审批/提问在你盯着窗口时到达不会消失——你离开窗口的那一刻补发，通知正文注明"另有 N 个会话在等待处理"。
-- **重试风暴冷却**：同一会话的等待提醒有 60 秒冷却，审批被反复触发不会轰炸；冷却结束后若仍在等待，会再提醒一次。
+- **重试风暴冷却**：同一会话的等待提醒有 60 秒冷却，审批被反复触发不会轰炸；冷却结束后，同一请求仍在等待时会再提醒一次。已处理的请求会从待发队列移除。
 - **事件过滤**：四类事件可独立开关。
 - **短防抖**：800ms 内的事件合并为一个突发再投递，多个 subagent 同时收尾不会轰炸。
 - **点击通知跳回窗口**：点击系统通知直接聚焦 DSH 窗口。
@@ -42,19 +42,20 @@ English summary is provided at the bottom of this file.
 | 方案 | 通知正文 | 代价 |
 |---|---|---|
 | 会话名 | 会话名 · 工作区名 | 无 |
-| **回复预览**（默认） | 最新回复的开头约 120 字（平台 `turnOutline` 投影预计算，覆盖未打开过的会话） | 无 |
+| **回复预览**（默认） | 平台提供的回复开头约 120 字，缺少预览时显示会话名 | 无 |
 | AI 总结 | 由你选择的模型把最新回复压缩成一句话摘要（默认 ≤20 字，提示词可自定义） | 完成类通知延迟数秒；消耗所选模型的 token |
 
-- **AI 总结**运行在宿主侧：回合结束时读取会话日志的最后一条助手消息（截断到 4000 字）发给所选模型；客户端按代数等待**本回合**的新摘要（最长 6 秒）——没等到、模型失败或超时，自动回退到回复预览/会话名，绝不阻塞 agent，也绝不会把上一轮的摘要错当成这一轮的。
+- **AI 总结按需生成。** 提醒开关、相应事件、窗口状态和系统通知权限均允许发送时，客户端按会话和回合编号请求摘要。宿主只向所选模型发送该回合可见回复中的最多 4000 字。多个客户端对同一回合的请求共用一次生成。
+- 系统通知最多等待 6 秒。超时、生成失败或回合不匹配时，使用本轮回复预览或会话名。等待期间已读、关闭提醒或卸载插件会取消这条通知。
 - **总结提示词可自由编辑**（设置里 AI 总结模式下）：内置默认 / 中文·English 两种风格一键填入，也可以自己写——语气、长度、语言偏好都在提示词里控制；留空即用默认。默认提示词对用户本人说话（第二人称、≤20 字），不是客观转述。
-- **审批/提问类通知不等待摘要**，立即发送（紧急性优先）。
-- 摘要会把回复内容发送给你所选模型的供应商——介意内容出站时请使用"回复预览"。
+- **审批和提问**在合并提醒后直接发送，始终使用本地内容。
+- 如需让回复内容留在本地，可选择「会话名」或「回复预览」。关闭提醒会阻止后续摘要调用，已经发送给模型的内容无法撤回。
 
 ## 设置
 
 在 **插件 → Lite Notify → 配置** 中调整（设置实时保存，无需另点保存）：
 
-- 总开关「启用提醒」（临时静默用）
+- 总开关「启用提醒」（关闭后同时停用 AI 总结）
 - 四类事件的开关
 - 提醒条件：仅失焦时（默认）/ 总是
 - 提示音开关、标题闪烁开关
@@ -69,7 +70,7 @@ English summary is provided at the bottom of this file.
 - **失焦判定是窗口级的**：完成/失败类事件在窗口聚焦期间发生则直接跳过，不会在你离开后补发。侧边栏的未读标记仍然会显示这些会话。
 - **"标记为未读"也会触发"任务完成"通知**：状态表不区分手动标记与真实完成，手动标记属于低频操作，文案按最常见的真实完成设计。
 - **回复预览的覆盖范围**：预览来自平台投影，只覆盖本连接覆盖过的会话；冷会话自动回退到"会话名"。
-- **AI 总结的边界**：未配置模型、模型调用失败或超时会自动回退；摘要内容会发往所选模型的供应商；摘要不适用于审批/提问类通知。
+- **AI 总结的边界**：未配置模型、模型调用失败或超时会自动回退；宿主会在内存中暂存本轮可见回复的开头。回复按「会话 + 回合」暂存，回合结束后最多保留 60 秒；连续紧接的下一回合不会提前清掉刚完成轮的摘要或本轮预览。手动中止、达到最大输出长度等非 `error` 结束按平台状态表规则归入「任务完成」提醒。
 - **面板遮挡**：设置等面板盖住会话视图时，平台照常确认已读，该次完成不会提醒（平台确认机制的限制）。
 - **卸载会话的未读残留**：已关闭/卸载会话的未读记录会持续计入标题闪烁计数，直到宿主重启或插件重载（平台限制）。
 - **浏览器拒绝通知权限时**，提示音与标题闪烁不受影响。
@@ -107,7 +108,7 @@ github:enenlhh/dsh-plugins#path:/dsh-lite-notify
 npm run verify:metadata   # 包元数据、lockfile、npm 版本 pin、files 清单
 npm run typecheck         # tsc --noEmit
 npm run build             # 重建 lib/（必须随源码提交）
-npm test                  # 78 个离线测试（node --test，无浏览器、无 profile 写入）
+npm test                  # 离线测试（node --test，无浏览器、无 profile 写入）
 npm run verify:artifacts  # 临时目录重建并逐字节比较 lib/
 npm run smoke:runtime     # 在 node:vm 里加载预构建 client.js 并用假上下文跑通 apply/dispose
 ```
@@ -122,4 +123,4 @@ MIT License，Copyright (c) 2026 Honghao Lai，见 [LICENSE](./LICENSE)。
 
 ## English summary
 
-**Lite Notify (`dsh-lite-notify`)** reminds you when any DSH session finishes, fails, or waits for your approval or answer — via system notification, a synthesized chime (distinct tones for done vs. needs-you), and a flashing `🔔 N · title` document title. Silent while the window is visible and focused (default `unfocused` condition); waiting-for-you events stay sticky and surface the moment you leave. Per-event toggles, burst merging with waiting-for-you priority, a per-session cooldown against approval retry storms, and click-to-focus notifications. Powered by the official `uiSession:sessionStatus` client table; zero model requests. Events (completed/failed/approval/question), condition, and channels are configurable in the plugin row settings. Install with `github:enenlhh/dsh-plugins#path:/dsh-lite-notify`. MIT © Honghao Lai.
+**Lite Notify (`dsh-lite-notify`)** reminds you when any DSH session finishes, fails, or waits for your approval or answer — via system notification, a synthesized chime (distinct tones for done vs. needs-you), and a flashing `🔔 N · title` document title. Silent while the window is visible and focused (default `unfocused` condition); waiting-for-you events stay sticky and surface the moment you leave. Per-event toggles, burst merging with waiting-for-you priority, a per-session cooldown against approval retry storms, and click-to-focus notifications. Session names and previews stay local. Optional AI summaries send up to 4,000 characters of the matching reply to your chosen model only for eligible completion or failure notifications. Disabling reminders stops new summary calls. Events (completed/failed/approval/question), condition, and channels are configurable in the plugin row settings. Install with `github:enenlhh/dsh-plugins#path:/dsh-lite-notify`. MIT © Honghao Lai.

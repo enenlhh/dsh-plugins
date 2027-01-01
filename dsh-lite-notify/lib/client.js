@@ -828,10 +828,10 @@ window.__ModuleLoader__.load({
 						codec: stringSessionId
 					},
 					{
-						name: "minGeneration",
-						wire: "minGeneration",
+						name: "turn",
+						wire: "turn",
 						source: "json",
-						codec: numberCodec("MinGeneration")
+						codec: numberCodec("Turn")
 					},
 					{
 						name: "maxWaitMs",
@@ -908,9 +908,10 @@ window.__ModuleLoader__.load({
 			return "pending";
 		}
 		/** Collapse the status table into the facts the diff rules compare. */
-		function factsOf(snapshot) {
+		function factsOf(snapshot, records) {
 			const facts = /* @__PURE__ */ new Map();
 			for (const [sessionId, status] of snapshot) facts.set(sessionId, {
+				completedTurn: records?.[sessionId]?.completedTurn,
 				unread: status.completionUnread,
 				failed: status.completionFailed,
 				pendingKey: status.pendingInteraction?.key,
@@ -927,12 +928,13 @@ window.__ModuleLoader__.load({
 			const events = [];
 			for (const [sessionId, facts] of next) {
 				const before = previous.get(sessionId) ?? EMPTY_FACTS;
-				if (facts.pendingKey !== void 0 && facts.pendingKey !== before.pendingKey) events.push({
+				if (facts.pendingKey !== void 0 && (facts.pendingKey !== before.pendingKey || facts.pendingKind !== before.pendingKind)) events.push({
 					kind: eventKindOfInteraction(facts.pendingKind),
 					sessionId
 				});
 				if (options.baseline) continue;
-				if (facts.unread && !before.unread) events.push({
+				const advanced = facts.completedTurn !== void 0 && before.completedTurn !== void 0 && facts.completedTurn > before.completedTurn;
+				if (facts.unread && (!before.unread || advanced)) events.push({
 					kind: facts.failed ? "failed" : "completed",
 					sessionId
 				});
@@ -943,6 +945,8 @@ window.__ModuleLoader__.load({
 			}
 			return events;
 		}
+		/** Per-session quiet window between waiting-for-you notifications. */
+		const WAITING_COOLDOWN_MS = 6e4;
 		function basenameOf(cwd) {
 			const trimmed = cwd.replace(/\/+$/, "");
 			const index = trimmed.lastIndexOf("/");
@@ -951,17 +955,15 @@ window.__ModuleLoader__.load({
 		var NotifierStore = class {
 			#deps;
 			#previous = /* @__PURE__ */ new Map();
-			#queue = [];
-			/** Waiting events that arrived while focused, keyed by session; latest wins. */
-			#sticky = /* @__PURE__ */ new Map();
-			#lastWaitingNotifyAt = /* @__PURE__ */ new Map();
+			#completions = /* @__PURE__ */ new Map();
+			#waiting = /* @__PURE__ */ new Map();
 			#cancelFlush;
+			#cancelReminder;
 			#disposers = [];
 			#done = false;
 			constructor(deps) {
 				this.#deps = deps;
 			}
-			/** Install every subscription; returns the idempotent disposer. */
 			start() {
 				const { status, settings, env } = this.#deps;
 				this.#disposers = [
@@ -969,128 +971,197 @@ window.__ModuleLoader__.load({
 						this.onStatus(false);
 					}),
 					settings.subscribe(() => {
-						this.publishAttention();
+						this.refresh();
 					}),
 					env.onFocusChange(() => {
 						this.#onFocusChange();
 					})
 				];
+				const reading = status.reading?.state;
+				if (reading) this.#disposers.push(reading.subscribe(() => {
+					this.onStatus(false);
+				}));
 				this.onStatus(true);
 				return () => {
 					this.dispose();
 				};
 			}
-			/** Re-read gated state after the settings scope appears or changes. */
 			refresh() {
+				if (this.#done) return;
+				const config = this.config();
+				for (const [id, event] of this.#completions) if (!this.#canDeliver(config) || !this.enabledFor(config, event)) this.#completions.delete(id);
+				if (this.#syncWaiting(config)) this.#scheduleFlush();
+				this.#scheduleReminder();
 				this.publishAttention();
 			}
 			dispose() {
 				if (this.#done) return;
 				this.#done = true;
 				this.#cancelFlush?.();
-				this.#cancelFlush = void 0;
+				this.#cancelReminder?.();
 				for (const dispose of this.#disposers) dispose();
 				this.#disposers = [];
-				this.#queue = [];
-				this.#sticky = /* @__PURE__ */ new Map();
-				this.#lastWaitingNotifyAt = /* @__PURE__ */ new Map();
+				this.#completions.clear();
+				this.#waiting.clear();
 				this.#deps.channels.setAttention(false, 0);
 			}
 			config() {
 				return this.#deps.settings.getSnapshot().value ?? DEFAULT_CONFIG;
 			}
+			#canDeliver(config) {
+				return config.enabled && (config.condition === "always" || !this.#deps.env.viewVisible());
+			}
+			#facts() {
+				const status = this.#deps.status;
+				return factsOf(status.getSnapshot(), status.reading?.state?.getSnapshot().items);
+			}
+			#outline(sessionId) {
+				return this.#outlineEntry(sessionId);
+			}
+			/** Find the outline entry for a specific turn, or the latest entry when turn is omitted. */
+			#outlineEntry(sessionId, turn) {
+				const list = this.#deps.sessions.list.getSnapshot().projectionsBySession?.[sessionId]?.values?.turnOutline;
+				if (list === void 0 || turn === void 0) return turn === void 0 ? list?.at(-1) : void 0;
+				for (let i = list.length - 1; i >= 0; i -= 1) if (list[i]?.turn === turn) return list[i];
+			}
+			#turn(sessionId, facts) {
+				if (facts.completedTurn !== void 0) {
+					const turn = facts.completedTurn;
+					return Number.isSafeInteger(turn) && turn > 0 ? turn : void 0;
+				}
+				const last = this.#outline(sessionId);
+				const turn = last?.turn;
+				return typeof last?.response === "string" && last.response.trim() !== "" && turn !== void 0 && Number.isSafeInteger(turn) && turn > 0 ? turn : void 0;
+			}
 			onStatus(baseline) {
 				if (this.#done) return;
-				const previous = this.#previous;
-				const next = factsOf(this.#deps.status.getSnapshot());
-				const events = diffFacts(previous, next, { baseline });
+				const next = this.#facts();
+				const events = diffFacts(this.#previous, next, { baseline });
 				this.#previous = next;
 				const config = this.config();
-				const now = this.#deps.env.now();
-				for (const sessionId of previous.keys()) {
-					if (next.has(sessionId)) continue;
-					this.#sticky.delete(sessionId);
-					this.#lastWaitingNotifyAt.delete(sessionId);
+				this.#syncWaiting(config);
+				for (const event of events) {
+					if (event.kind !== "completed" && event.kind !== "failed") continue;
+					if (this.#canDeliver(config) && this.enabledFor(config, event)) {
+						const turn = this.#turn(event.sessionId, next.get(event.sessionId));
+						this.#completions.set(event.sessionId, {
+							...event,
+							turn
+						});
+					}
 				}
-				for (const [sessionId, facts] of next) {
-					if (facts.pendingKey === void 0) {
-						this.#sticky.delete(sessionId);
-						this.#lastWaitingNotifyAt.delete(sessionId);
+				if (events.length > 0) this.#scheduleFlush();
+				this.#scheduleReminder();
+				this.publishAttention();
+			}
+			/** One state machine per live interaction. A replacement inherits the
+			* session's cooldown. An answer or departure removes it entirely. */
+			#syncWaiting(config) {
+				let changed = false;
+				for (const id of this.#waiting.keys()) if (this.#previous.get(id)?.pendingKey === void 0) this.#waiting.delete(id);
+				for (const [sessionId, facts] of this.#previous) {
+					if (facts.pendingKey === void 0) continue;
+					const kind = eventKindOfInteraction(facts.pendingKind);
+					if (!config.enabled || !this.enabledFor(config, {
+						sessionId,
+						kind
+					})) {
+						this.#waiting.delete(sessionId);
 						continue;
 					}
-					const kind = eventKindOfInteraction(facts.pendingKind);
-					if (!this.enabledFor(config, {
+					const prior = this.#waiting.get(sessionId);
+					if (prior?.pendingKey === facts.pendingKey && prior.kind === kind) continue;
+					this.#waiting.set(sessionId, {
+						sessionId,
 						kind,
-						sessionId
-					})) continue;
-					const last = this.#lastWaitingNotifyAt.get(sessionId);
-					if (last !== void 0 && now - last >= 6e4) events.push({
-						kind,
-						sessionId
+						pendingKey: facts.pendingKey,
+						lastSent: prior?.lastSent,
+						phase: "initial"
 					});
+					changed = true;
 				}
-				if (events.length > 0) {
-					this.#queue.push(...events);
-					if (this.#cancelFlush === void 0) this.#cancelFlush = this.#deps.env.schedule(() => {
-						this.#cancelFlush = void 0;
-						this.flush();
-					}, 800);
-				}
-				this.publishAttention();
+				return changed;
+			}
+			#scheduleFlush() {
+				if (this.#cancelFlush !== void 0) return;
+				this.#cancelFlush = this.#deps.env.schedule(() => {
+					this.#cancelFlush = void 0;
+					this.flush();
+				}, 800);
+			}
+			#scheduleReminder() {
+				this.#cancelReminder?.();
+				this.#cancelReminder = void 0;
+				if (this.#done || !this.#canDeliver(this.config())) return;
+				let deadline = 1e400;
+				for (const event of this.#waiting.values()) if (event.phase !== "done" && event.lastSent !== void 0) deadline = Math.min(deadline, event.lastSent + WAITING_COOLDOWN_MS);
+				if (deadline === 1e400) return;
+				this.#cancelReminder = this.#deps.env.schedule(() => {
+					this.#cancelReminder = void 0;
+					this.flush();
+				}, Math.max(0, deadline - this.#deps.env.now()));
 			}
 			#onFocusChange() {
 				if (this.#done) return;
-				if (!this.#deps.env.viewVisible() && (this.#sticky.size > 0 || this.#queue.length > 0)) this.flush();
+				if (!this.#canDeliver(this.config())) {
+					this.#completions.clear();
+					this.#scheduleReminder();
+				} else if (this.#waiting.size > 0) this.flush();
 				this.publishAttention();
 			}
-			#isWaiting(kind) {
-				return PRIORITY[kind] === 1;
+			#currentCompletion(event, config) {
+				const row = this.#deps.status.getSnapshot().get(event.sessionId);
+				if (this.#done || !this.#canDeliver(config) || !this.enabledFor(config, event) || !row?.completionUnread || row.completionFailed !== (event.kind === "failed")) return false;
+				const facts = this.#previous.get(event.sessionId);
+				return facts !== void 0 && (event.turn === void 0 || event.turn === this.#turn(event.sessionId, facts));
 			}
-			/** Deliver at most one notification for the queued burst. */
+			/** Merge due reminders and unread completions, checking current state at delivery. */
 			flush() {
-				const queue = this.#queue;
-				this.#queue = [];
+				if (this.#done) return;
+				this.#cancelFlush?.();
+				this.#cancelFlush = void 0;
 				const config = this.config();
-				if (!config.enabled || queue.length === 0 && this.#sticky.size === 0) return;
-				if (config.condition === "unfocused" && this.#deps.env.viewVisible()) {
-					for (const event of queue) if (this.#isWaiting(event.kind)) this.#sticky.set(event.sessionId, event);
-					return;
-				}
-				const pool = new Map(this.#sticky);
-				for (const event of queue) pool.set(event.sessionId, event);
+				const completions = [...this.#completions.values()];
+				this.#completions.clear();
+				if (!this.#canDeliver(config)) return;
 				const now = this.#deps.env.now();
-				const ordered = [...pool.values()].sort((left, right) => PRIORITY[right.kind] - PRIORITY[left.kind]);
-				const cooling = (event) => {
-					if (!this.#isWaiting(event.kind)) return false;
-					const last = this.#lastWaitingNotifyAt.get(event.sessionId);
-					return last !== void 0 && now - last < 6e4;
-				};
-				const candidate = ordered.find((event) => this.enabledFor(config, event) && !cooling(event));
-				if (candidate === void 0) {
-					this.#sticky = new Map([...pool.entries()].filter(([, event]) => this.#isWaiting(event.kind)));
-					return;
+				const status = this.#deps.status.getSnapshot();
+				const due = [];
+				for (const [id, event] of this.#waiting) {
+					const current = status.get(id)?.pendingInteraction;
+					if (current?.key !== event.pendingKey || eventKindOfInteraction(current.kind) !== event.kind || !this.enabledFor(config, event)) this.#waiting.delete(id);
+					else if (event.phase !== "done" && (event.lastSent === void 0 || now - event.lastSent >= 6e4)) due.push(event);
 				}
-				const waitingSessions = new Set(ordered.filter((event) => this.#isWaiting(event.kind) && this.enabledFor(config, event)).map((event) => event.sessionId));
-				const waitingOthers = waitingSessions.has(candidate.sessionId) ? waitingSessions.size - 1 : waitingSessions.size;
-				if (this.#isWaiting(candidate.kind)) this.#lastWaitingNotifyAt.set(candidate.sessionId, now);
-				pool.delete(candidate.sessionId);
-				this.#sticky = new Map([...pool.entries()].filter(([, event]) => this.#isWaiting(event.kind)));
-				const summary = this.#deps.sessions.list.getSnapshot().byId[candidate.sessionId];
-				const cwd = summary?.cwd;
-				const preview = config.bodyMode !== "session-name" ? this.#readPreview(candidate.sessionId) : void 0;
+				const candidate = due[0] ?? completions.filter((event) => this.#currentCompletion(event, config)).sort((a, b) => PRIORITY[b.kind] - PRIORITY[a.kind])[0];
+				for (const event of due) {
+					event.lastSent = now;
+					event.phase = event.phase === "initial" ? "repeat" : "done";
+				}
+				this.#scheduleReminder();
+				if (candidate === void 0) return;
+				const { sessionId, kind } = candidate;
+				const waitingOthers = this.#waiting.size - (this.#waiting.has(sessionId) ? 1 : 0);
+				const summary = this.#deps.sessions.list.getSnapshot().byId[sessionId];
+				const turn = "turn" in candidate ? candidate.turn : void 0;
+				const entry = this.#outlineEntry(sessionId, turn);
+				const preview = config.bodyMode !== "session-name" && (turn === void 0 || entry !== void 0) ? entry?.response : void 0;
 				this.#deps.channels.notify({
-					kind: candidate.kind,
-					sessionId: candidate.sessionId,
+					kind,
+					sessionId,
 					title: summary?.displayTitle ?? "",
-					workspace: cwd === void 0 ? void 0 : basenameOf(cwd),
-					...preview !== void 0 && preview !== "" ? { preview } : {},
+					workspace: summary?.cwd === void 0 ? void 0 : basenameOf(summary.cwd),
+					...preview ? { preview } : {},
 					bodyMode: config.bodyMode,
+					...config.bodyMode === "llm-summary" && config.summaryModel && turn !== void 0 ? { turn } : {},
 					...waitingOthers > 0 ? { waitingOthers } : {}
+				}, () => {
+					if (this.#done) return false;
+					const current = this.config();
+					if (current.bodyMode !== config.bodyMode) return false;
+					if (!("pendingKey" in candidate)) return this.#currentCompletion(candidate, current);
+					const pending = this.#deps.status.getSnapshot().get(candidate.sessionId)?.pendingInteraction;
+					return this.#canDeliver(current) && this.enabledFor(current, candidate) && pending !== void 0 && pending.key === candidate.pendingKey && eventKindOfInteraction(pending.kind) === candidate.kind;
 				});
-			}
-			/** The turnOutline preview the platform computed for the session, if covered. */
-			#readPreview(sessionId) {
-				return ((this.#deps.sessions.list.getSnapshot().projectionsBySession?.[sessionId])?.values?.turnOutline)?.at(-1)?.response ?? "";
 			}
 			enabledFor(config, event) {
 				switch (event.kind) {
@@ -1123,7 +1194,7 @@ window.__ModuleLoader__.load({
 		const LOCALE_NS = "lite-notify";
 		const zh = {
 			configSummary: "会话完成、失败或等待你处理（批准 / 提问 / 计划确认）时提醒：系统通知、提示音、标题闪烁；默认窗口失焦或隐藏时才提醒。",
-			intro: "任意会话完成任务、失败或需要你处理时提醒。为避免打扰，默认只在 DSH 窗口失焦或隐藏时提醒；聚焦期间发生的事件不会补发，回来后可在侧边栏查看未读会话。",
+			intro: "默认只在 DSH 窗口失焦或隐藏时提醒。离开窗口时会补发仍待处理的审批和提问。聚焦期间的完成和失败记录可在侧边栏查看。",
 			sectionEvents: "提醒事件",
 			sectionBehavior: "触发时机",
 			sectionChannels: "提醒方式",
@@ -1160,7 +1231,7 @@ window.__ModuleLoader__.load({
 			bodyModeSessionName: "会话名",
 			bodyModeReplyPreview: "回复预览",
 			bodyModeLlmSummary: "AI 总结",
-			bodyModeHint: "回复预览：显示最新回复的开头约 120 字（即时、不耗 token）。AI 总结：由下方模型生成摘要，完成类通知会稍等数秒，失败自动回退到会话名。",
+			bodyModeHint: "回复预览显示回复开头约 120 字。启用 AI 总结后，插件会在发送完成或失败通知前，把本轮回复开头最多 4000 字发给所选模型，消耗 token。最多等待 6 秒，未取得摘要时显示本轮预览或会话名。",
 			summaryModelLabel: "总结模型",
 			summaryModelHint: "生成 AI 总结所用的模型（来自当前模型目录）。未选择时自动回退到回复预览。",
 			summaryModelUnavailable: "模型目录不可用，暂时无法选择总结模型。",
@@ -1171,7 +1242,7 @@ window.__ModuleLoader__.load({
 			presetDefault: "默认",
 			presetEnglish: "English",
 			presetDefaultText: "把这段 AI 助手的回复改写成一句直接说给用户本人听的通知：用\"你\"称呼用户，一句话告诉他结果或需要他知道的事。不超过 20 个字，只输出这一句话；自然直接，禁止客观转述，不加前缀、引号或解释。",
-			presetEnglishText: "用不超过 80 字的中文，把这段 AI 助手回复改写成直接说给用户本人听的通知（用\"你\"称呼），只输出摘要文本，不要前缀、引号或解释。",
+			presetEnglishText: "Write one short notification in English. Address the user directly and state the outcome in under 15 words. Output only the notification.",
 			summaryGrantHint: "系统通知需在下方设置中授权。",
 			untitled: "会话",
 			readonly: "当前设置只读。",
@@ -1181,7 +1252,7 @@ window.__ModuleLoader__.load({
 		};
 		const en = {
 			configSummary: "Reminds you when a session finishes, fails, or waits for you (approval / question / plan review): system notification, chime, and title flash; only while the window is unfocused or hidden by default.",
-			intro: "Get reminded when any session finishes, fails, or needs you. To avoid disturbance the notifier stays silent while the DSH window is visible and focused; events fired while focused are not replayed — check the sidebar unread marks afterwards.",
+			intro: "By default, reminders appear when DSH is hidden or unfocused. Pending approvals and questions surface when you leave. Completions and failures that occurred while focused remain in the sidebar.",
 			sectionEvents: "Events",
 			sectionBehavior: "When to notify",
 			sectionChannels: "Channels",
@@ -1218,7 +1289,7 @@ window.__ModuleLoader__.load({
 			bodyModeSessionName: "Session name",
 			bodyModeReplyPreview: "Reply preview",
 			bodyModeLlmSummary: "AI summary",
-			bodyModeHint: "Reply preview: the first ~120 characters of the latest reply (instant, no tokens). AI summary: the model below condenses it; completion notifications wait a few seconds and fall back to the session name on failure.",
+			bodyModeHint: "Reply previews show about 120 characters. AI summaries send up to 4,000 characters from the same turn to the selected model for completion and failure notifications. This uses tokens. After six seconds the notification falls back to the matching preview or session name.",
 			summaryModelLabel: "Summary model",
 			summaryModelHint: "The model used to produce AI summaries (from the current model catalog). Without a choice the notifier falls back to the reply preview.",
 			summaryModelUnavailable: "The model catalog is unavailable; the summary model cannot be picked right now.",
@@ -1251,10 +1322,6 @@ window.__ModuleLoader__.load({
 		];
 		/** How long a completion notification waits for the AI summary before falling back. */
 		const SUMMARY_WAIT_MS = 6e3;
-		/** Transport cap for the immediate peek; the host answers it without waiting. */
-		const SUMMARY_PEEK_MS = 2e3;
-		/** Client-side safety ceiling over the host's own long-poll cap. */
-		const SUMMARY_OUTER_MS = 12e3;
 		function apply(ctx) {
 			ctx.effect(() => ctx.locale.register(LOCALE_NS, {
 				zh,
@@ -1269,24 +1336,26 @@ window.__ModuleLoader__.load({
 				sessions: ctx.sessions,
 				settings,
 				channels: {
-					notify: (dispatch) => {
-						if (!(dispatch.bodyMode === "llm-summary" && (dispatch.kind === "completed" || dispatch.kind === "failed"))) showNotification(t, dispatch, navigate);
-						else (async () => {
-							const service = remoteService(ctx, "remote:notifierState");
-							if (service === void 0) return showNotification(t, dispatch, navigate);
-							const peek = await withTimeout(service.getSummary(dispatch.sessionId, 1, 0), SUMMARY_PEEK_MS);
-							const baseGeneration = peek?.ok === true && peek.value !== void 0 ? peek.value.generation : 0;
-							const waited = await withTimeout(service.getSummary(dispatch.sessionId, baseGeneration + 1, SUMMARY_WAIT_MS), SUMMARY_OUTER_MS);
-							const fresh = waited?.ok === true ? waited.value : void 0;
-							const text = fresh !== void 0 && fresh.generation > baseGeneration && fresh.text !== "" ? fresh.text : void 0;
+					notify: (dispatch, stillCurrent) => {
+						const { sessionId, turn } = dispatch;
+						if (settings.getSnapshot().value?.sound ?? true) playChime(chimeKindFor(dispatch.kind));
+						if (notificationPermission() !== "granted") return;
+						if (dispatch.bodyMode !== "llm-summary" || turn === void 0 || dispatch.kind !== "completed" && dispatch.kind !== "failed") {
+							showNotification(t, dispatch, navigate);
+							return;
+						}
+						const service = remoteService(ctx, "remote:notifierState");
+						if (!service) return showNotification(t, dispatch, navigate);
+						const request = async () => service.getSummary(sessionId, turn, SUMMARY_WAIT_MS);
+						withTimeout(request(), 7e3).then((result) => {
+							if (!stillCurrent()) return;
+							const entry = result?.ok ? result.value : void 0;
+							const text = entry?.sessionId === sessionId && entry.turn === turn ? entry.text : "";
 							showNotification(t, {
 								...dispatch,
-								preview: text ?? dispatch.preview
+								preview: text || dispatch.preview
 							}, navigate);
-						})().catch(() => {
-							showNotification(t, dispatch, navigate);
 						});
-						if (settings.getSnapshot().value?.sound ?? true) playChime(chimeKindFor(dispatch.kind));
 					},
 					setAttention: (active, count) => {
 						titleChannel.update(active, count);

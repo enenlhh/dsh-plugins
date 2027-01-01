@@ -8,7 +8,7 @@ export const LOCALE_NS = 'lite-notify'
 
 export const zh = {
   configSummary: '会话完成、失败或等待你处理（批准 / 提问 / 计划确认）时提醒：系统通知、提示音、标题闪烁；默认窗口失焦或隐藏时才提醒。',
-  intro: '任意会话完成任务、失败或需要你处理时提醒。为避免打扰，默认只在 DSH 窗口失焦或隐藏时提醒；聚焦期间发生的事件不会补发，回来后可在侧边栏查看未读会话。',
+  intro: '默认只在 DSH 窗口失焦或隐藏时提醒。离开窗口时会补发仍待处理的审批和提问。聚焦期间的完成和失败记录可在侧边栏查看。',
   sectionEvents: '提醒事件',
   sectionBehavior: '触发时机',
   sectionChannels: '提醒方式',
@@ -45,7 +45,7 @@ export const zh = {
   bodyModeSessionName: '会话名',
   bodyModeReplyPreview: '回复预览',
   bodyModeLlmSummary: 'AI 总结',
-  bodyModeHint: '回复预览：显示最新回复的开头约 120 字（即时、不耗 token）。AI 总结：由下方模型生成摘要，完成类通知会稍等数秒，失败自动回退到会话名。',
+  bodyModeHint: '回复预览显示回复开头约 120 字。启用 AI 总结后，插件会在发送完成或失败通知前，把本轮回复开头最多 4000 字发给所选模型，消耗 token。最多等待 6 秒，未取得摘要时显示本轮预览或会话名。',
   summaryModelLabel: '总结模型',
   summaryModelHint: '生成 AI 总结所用的模型（来自当前模型目录）。未选择时自动回退到回复预览。',
   summaryModelUnavailable: '模型目录不可用，暂时无法选择总结模型。',
@@ -56,7 +56,7 @@ export const zh = {
   presetDefault: '默认',
   presetEnglish: 'English',
   presetDefaultText: '把这段 AI 助手的回复改写成一句直接说给用户本人听的通知：用"你"称呼用户，一句话告诉他结果或需要他知道的事。不超过 20 个字，只输出这一句话；自然直接，禁止客观转述，不加前缀、引号或解释。',
-  presetEnglishText: '用不超过 80 字的中文，把这段 AI 助手回复改写成直接说给用户本人听的通知（用"你"称呼），只输出摘要文本，不要前缀、引号或解释。',
+  presetEnglishText: 'Write one short notification in English. Address the user directly and state the outcome in under 15 words. Output only the notification.',
   summaryGrantHint: '系统通知需在下方设置中授权。',
   untitled: '会话',
   readonly: '当前设置只读。',
@@ -69,7 +69,7 @@ export type NotifierLocaleKey = keyof typeof zh
 
 export const en: Record<NotifierLocaleKey, string> = {
   configSummary: 'Reminds you when a session finishes, fails, or waits for you (approval / question / plan review): system notification, chime, and title flash; only while the window is unfocused or hidden by default.',
-  intro: 'Get reminded when any session finishes, fails, or needs you. To avoid disturbance the notifier stays silent while the DSH window is visible and focused; events fired while focused are not replayed — check the sidebar unread marks afterwards.',
+  intro: 'By default, reminders appear when DSH is hidden or unfocused. Pending approvals and questions surface when you leave. Completions and failures that occurred while focused remain in the sidebar.',
   sectionEvents: 'Events',
   sectionBehavior: 'When to notify',
   sectionChannels: 'Channels',
@@ -106,7 +106,7 @@ export const en: Record<NotifierLocaleKey, string> = {
   bodyModeSessionName: 'Session name',
   bodyModeReplyPreview: 'Reply preview',
   bodyModeLlmSummary: 'AI summary',
-  bodyModeHint: 'Reply preview: the first ~120 characters of the latest reply (instant, no tokens). AI summary: the model below condenses it; completion notifications wait a few seconds and fall back to the session name on failure.',
+  bodyModeHint: 'Reply previews show about 120 characters. AI summaries send up to 4,000 characters from the same turn to the selected model for completion and failure notifications. This uses tokens. After six seconds the notification falls back to the matching preview or session name.',
   summaryModelLabel: 'Summary model',
   summaryModelHint: 'The model used to produce AI summaries (from the current model catalog). Without a choice the notifier falls back to the reply preview.',
   summaryModelUnavailable: 'The model catalog is unavailable; the summary model cannot be picked right now.',

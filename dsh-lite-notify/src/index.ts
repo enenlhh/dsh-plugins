@@ -4,17 +4,17 @@ import { provideNotifierState } from './host/typert.ts'
 
 /**
  * Host half of the notifier bundle: the Config schema serves the settings
- * namespace, and the summary engine produces AI summaries for the client on
- * `turn/end`. The Client module owns every notification behavior.
+ * namespace. The client asks for a particular turn only when ready to notify.
  */
 export function apply(ctx: HostContextLike, config?: VolatileLike): void {
   const engine = new SummaryEngine(ctx, config)
   const service = {
-    getSummary: (sessionId: string, minGeneration: number, maxWaitMs: number) =>
-      engine.getSummary(sessionId, minGeneration, maxWaitMs),
+    getSummary: (sessionId: string, turn: number, maxWaitMs: number) =>
+      engine.getSummary(sessionId, turn, maxWaitMs),
     setLocale: (language: string) => {
-      engine.setLocale(language === 'en' ? 'en' : 'zh')
-      return Promise.resolve({ language: language === 'en' ? 'en' : 'zh' })
+      const selected = language === 'en' ? 'en' : 'zh'
+      engine.setLocale(selected)
+      return Promise.resolve(selected)
     },
   }
   provideNotifierState(ctx, service)

@@ -4,13 +4,12 @@
  * pulling host runtime code into the client bundle.
  */
 
-/** One AI summary, or an empty text when the host has none for the session. */
+/** A response always identifies the requested turn. Empty text requests a local fallback. */
 export interface SummaryEntry {
   sessionId: string
+  turn: number
   text: string
   at: number
-  /** Bumps on every stored summary; the client waits for one beyond its peek. */
-  generation: number
 }
 
 /** The result envelope every RPC call resolves to: failures are returned, not thrown. */

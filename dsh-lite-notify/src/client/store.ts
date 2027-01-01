@@ -16,7 +16,7 @@
  */
 import { diffFacts, eventKindOfInteraction, factsOf, PRIORITY, type NotifierEvent, type NotifierEventKind, type SessionFacts } from './diff.ts'
 import { DEFAULT_CONFIG, type NotifierConfig } from '../shared/config.ts'
-import type { HostObservable, SessionStatusSnapshotLike, SessionsLike } from './types.ts'
+import type { SessionStatusTableLike, SessionsLike } from './types.ts'
 import type { NotifierSettingsScope } from './settings-scope.ts'
 
 /** Quiet window that merges bursts of events into one notification. */
@@ -27,14 +27,15 @@ export const WAITING_COOLDOWN_MS = 60_000
 
 export interface NotifierChannels {
   notify(dispatch: {
-    kind: string
+    kind: NotifierEventKind
     sessionId: string
+    turn?: number
     title: string
     workspace?: string
     waitingOthers?: number
     preview?: string
     bodyMode: import('../shared/config.ts').NotificationBodyMode
-  }): void
+  }, stillCurrent: () => boolean): void
   setAttention(active: boolean, count: number): void
 }
 
@@ -49,7 +50,7 @@ export interface NotifierEnv {
 }
 
 export interface NotifierStoreDeps {
-  status: HostObservable<SessionStatusSnapshotLike>
+  status: SessionStatusTableLike
   sessions: SessionsLike
   settings: NotifierSettingsScope
   channels: NotifierChannels
@@ -62,14 +63,23 @@ function basenameOf(cwd: string): string {
   return index === -1 ? trimmed : trimmed.slice(index + 1)
 }
 
+interface WaitingReminder extends NotifierEvent {
+  pendingKey: string
+  lastSent?: number
+  phase: 'initial' | 'repeat' | 'done'
+}
+
+interface Completion extends NotifierEvent {
+  turn?: number
+}
+
 export class NotifierStore {
   readonly #deps: NotifierStoreDeps
   #previous: ReadonlyMap<string, SessionFacts> = new Map()
-  #queue: NotifierEvent[] = []
-  /** Waiting events that arrived while focused, keyed by session; latest wins. */
-  #sticky = new Map<string, NotifierEvent>()
-  #lastWaitingNotifyAt = new Map<string, number>()
+  readonly #completions = new Map<string, Completion>()
+  readonly #waiting = new Map<string, WaitingReminder>()
   #cancelFlush: (() => void) | undefined
+  #cancelReminder: (() => void) | undefined
   #disposers: Array<() => void> = []
   #done = false
 
@@ -77,22 +87,30 @@ export class NotifierStore {
     this.#deps = deps
   }
 
-  /** Install every subscription; returns the idempotent disposer. */
   start(): () => void {
     const { status, settings, env } = this.#deps
-    // The Session list is only read at flush time for notification text, so it
-    // needs no subscription here.
     this.#disposers = [
       status.subscribe(() => { this.onStatus(false) }),
-      settings.subscribe(() => { this.publishAttention() }),
+      settings.subscribe(() => { this.refresh() }),
       env.onFocusChange(() => { this.#onFocusChange() }),
     ]
+    // A second unread turn can update the reading record without changing
+    // either boolean in the public table.
+    const reading = status.reading?.state
+    if (reading) this.#disposers.push(reading.subscribe(() => { this.onStatus(false) }))
     this.onStatus(true)
     return () => { this.dispose() }
   }
 
-  /** Re-read gated state after the settings scope appears or changes. */
   refresh(): void {
+    if (this.#done) return
+    const config = this.config()
+    for (const [id, event] of this.#completions) {
+      if (!this.#canDeliver(config) || !this.enabledFor(config, event)) this.#completions.delete(id)
+    }
+    const changed = this.#syncWaiting(config)
+    if (changed) this.#scheduleFlush()
+    this.#scheduleReminder()
     this.publishAttention()
   }
 
@@ -100,12 +118,11 @@ export class NotifierStore {
     if (this.#done) return
     this.#done = true
     this.#cancelFlush?.()
-    this.#cancelFlush = undefined
+    this.#cancelReminder?.()
     for (const dispose of this.#disposers) dispose()
     this.#disposers = []
-    this.#queue = []
-    this.#sticky = new Map()
-    this.#lastWaitingNotifyAt = new Map()
+    this.#completions.clear()
+    this.#waiting.clear()
     this.#deps.channels.setAttention(false, 0)
   }
 
@@ -113,118 +130,193 @@ export class NotifierStore {
     return this.#deps.settings.getSnapshot().value ?? DEFAULT_CONFIG
   }
 
+  #canDeliver(config: NotifierConfig): boolean {
+    return config.enabled && (config.condition === 'always' || !this.#deps.env.viewVisible())
+  }
+
+  #facts(): Map<string, SessionFacts> {
+    const status = this.#deps.status
+    return factsOf(status.getSnapshot(), status.reading?.state?.getSnapshot().items)
+  }
+
+  #outline(sessionId: string) {
+    return this.#outlineEntry(sessionId)
+  }
+
+  /** Find the outline entry for a specific turn, or the latest entry when turn is omitted. */
+  #outlineEntry(sessionId: string, turn?: number) {
+    const list = this.#deps.sessions.list.getSnapshot().projectionsBySession?.[sessionId]?.values?.turnOutline
+    if (list === undefined || turn === undefined) return turn === undefined ? list?.at(-1) : undefined
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i]?.turn === turn) return list[i]
+    }
+    return undefined
+  }
+
+  #turn(sessionId: string, facts: SessionFacts): number | undefined {
+    if (facts.completedTurn !== undefined) {
+      const turn = facts.completedTurn
+      return Number.isSafeInteger(turn) && turn > 0 ? turn : undefined
+    }
+    // Fallback without completedTurn: never treat an in-progress turn with an
+    // empty response as the just-completed turn.
+    const last = this.#outline(sessionId)
+    const turn = last?.turn
+    const hasResponse = typeof last?.response === 'string' && last.response.trim() !== ''
+    return hasResponse && turn !== undefined && Number.isSafeInteger(turn) && turn > 0 ? turn : undefined
+  }
+
   onStatus(baseline: boolean): void {
     if (this.#done) return
-    const previous = this.#previous
-    const next = factsOf(this.#deps.status.getSnapshot())
-    const events = diffFacts(previous, next, { baseline })
+    const next = this.#facts()
+    const events = diffFacts(this.#previous, next, { baseline })
     this.#previous = next
     const config = this.config()
-    const now = this.#deps.env.now()
-    // Sessions that left the table (closed, archived, unloaded) drop their
-    // sticky entry and cooldown so nothing stale resurfaces later.
-    for (const sessionId of previous.keys()) {
-      if (next.has(sessionId)) continue
-      this.#sticky.delete(sessionId)
-      this.#lastWaitingNotifyAt.delete(sessionId)
+    this.#syncWaiting(config)
+    for (const event of events) {
+      if (event.kind !== 'completed' && event.kind !== 'failed') continue
+      // Only a live interaction survives a focused arrival. Priority alone
+      // says nothing about whether an event can be deferred.
+      if (this.#canDeliver(config) && this.enabledFor(config, event)) {
+        const turn = this.#turn(event.sessionId, next.get(event.sessionId)!)
+        this.#completions.set(event.sessionId, { ...event, turn })
+      }
     }
-    for (const [sessionId, facts] of next) {
-      if (facts.pendingKey === undefined) {
-        // Answered or gone: the cooldown and the sticky entry lose meaning.
-        this.#sticky.delete(sessionId)
-        this.#lastWaitingNotifyAt.delete(sessionId)
+    if (events.length > 0) this.#scheduleFlush()
+    this.#scheduleReminder()
+    this.publishAttention()
+  }
+
+  /** One state machine per live interaction. A replacement inherits the
+   * session's cooldown. An answer or departure removes it entirely. */
+  #syncWaiting(config: NotifierConfig): boolean {
+    let changed = false
+    for (const id of this.#waiting.keys()) {
+      if (this.#previous.get(id)?.pendingKey === undefined) this.#waiting.delete(id)
+    }
+    for (const [sessionId, facts] of this.#previous) {
+      if (facts.pendingKey === undefined) continue
+      const kind = eventKindOfInteraction(facts.pendingKind)
+      if (!config.enabled || !this.enabledFor(config, { sessionId, kind })) {
+        this.#waiting.delete(sessionId)
         continue
       }
-      const kind = eventKindOfInteraction(facts.pendingKind)
-      if (!this.enabledFor(config, { kind, sessionId })) continue
-      const last = this.#lastWaitingNotifyAt.get(sessionId)
-      // A still-pending session reminds again once its quiet window has expired.
-      if (last !== undefined && now - last >= WAITING_COOLDOWN_MS) {
-        events.push({ kind, sessionId })
+      const prior = this.#waiting.get(sessionId)
+      if (prior?.pendingKey === facts.pendingKey && prior.kind === kind) continue
+      this.#waiting.set(sessionId, {
+        sessionId, kind, pendingKey: facts.pendingKey, lastSent: prior?.lastSent, phase: 'initial',
+      })
+      changed = true
+    }
+    return changed
+  }
+
+  #scheduleFlush(): void {
+    if (this.#cancelFlush !== undefined) return
+    this.#cancelFlush = this.#deps.env.schedule(() => {
+      this.#cancelFlush = undefined
+      this.flush()
+    }, DEBOUNCE_MS)
+  }
+
+  #scheduleReminder(): void {
+    this.#cancelReminder?.()
+    this.#cancelReminder = undefined
+    if (this.#done || !this.#canDeliver(this.config())) return
+    let deadline = Infinity
+    for (const event of this.#waiting.values()) {
+      if (event.phase !== 'done' && event.lastSent !== undefined) {
+        deadline = Math.min(deadline, event.lastSent + WAITING_COOLDOWN_MS)
       }
     }
-    if (events.length > 0) {
-      this.#queue.push(...events)
-      if (this.#cancelFlush === undefined) {
-        this.#cancelFlush = this.#deps.env.schedule(() => {
-          this.#cancelFlush = undefined
-          this.flush()
-        }, DEBOUNCE_MS)
-      }
-    }
-    this.publishAttention()
+    if (deadline === Infinity) return
+    this.#cancelReminder = this.#deps.env.schedule(() => {
+      this.#cancelReminder = undefined
+      this.flush()
+    }, Math.max(0, deadline - this.#deps.env.now()))
   }
 
   #onFocusChange(): void {
     if (this.#done) return
-    // Leaving the window is the moment sticky waiting events finally speak.
-    if (!this.#deps.env.viewVisible() && (this.#sticky.size > 0 || this.#queue.length > 0)) this.flush()
+    if (!this.#canDeliver(this.config())) {
+      this.#completions.clear()
+      this.#scheduleReminder()
+    } else if (this.#waiting.size > 0) {
+      this.flush()
+    }
     this.publishAttention()
   }
 
-  #isWaiting(kind: NotifierEventKind): boolean {
-    return PRIORITY[kind] === 1
+  #currentCompletion(event: Completion, config: NotifierConfig): boolean {
+    const row = this.#deps.status.getSnapshot().get(event.sessionId)
+    if (this.#done || !this.#canDeliver(config) || !this.enabledFor(config, event) ||
+      !row?.completionUnread || row.completionFailed !== (event.kind === 'failed')) return false
+    const facts = this.#previous.get(event.sessionId)
+    return facts !== undefined && (event.turn === undefined || event.turn === this.#turn(event.sessionId, facts))
   }
 
-  /** Deliver at most one notification for the queued burst. */
+  /** Merge due reminders and unread completions, checking current state at delivery. */
   flush(): void {
-    const queue = this.#queue
-    this.#queue = []
+    if (this.#done) return
+    this.#cancelFlush?.()
+    this.#cancelFlush = undefined
     const config = this.config()
-    if (!config.enabled || (queue.length === 0 && this.#sticky.size === 0)) return
-    if (config.condition === 'unfocused' && this.#deps.env.viewVisible()) {
-      // The user is present: drop completions, keep waiting events sticky.
-      for (const event of queue) {
-        if (this.#isWaiting(event.kind)) this.#sticky.set(event.sessionId, event)
-      }
-      return
-    }
-    // Newest observation per session: queued events supersede sticky ones.
-    const pool = new Map(this.#sticky)
-    for (const event of queue) pool.set(event.sessionId, event)
+    const completions = [...this.#completions.values()]
+    this.#completions.clear()
+    if (!this.#canDeliver(config)) return
     const now = this.#deps.env.now()
-    const ordered = [...pool.values()].sort((left, right) => PRIORITY[right.kind] - PRIORITY[left.kind])
-    const cooling = (event: NotifierEvent): boolean => {
-      if (!this.#isWaiting(event.kind)) return false
-      const last = this.#lastWaitingNotifyAt.get(event.sessionId)
-      return last !== undefined && now - last < WAITING_COOLDOWN_MS
+    const status = this.#deps.status.getSnapshot()
+    const due: WaitingReminder[] = []
+    for (const [id, event] of this.#waiting) {
+      const current = status.get(id)?.pendingInteraction
+      if (current?.key !== event.pendingKey || eventKindOfInteraction(current.kind) !== event.kind ||
+        !this.enabledFor(config, event)) {
+        this.#waiting.delete(id)
+      } else if (event.phase !== 'done' &&
+        (event.lastSent === undefined || now - event.lastSent >= WAITING_COOLDOWN_MS)) {
+        due.push(event)
+      }
     }
-    // Array.sort is stable, so equal-priority events keep their arrival order.
-    const candidate = ordered.find(event => this.enabledFor(config, event) && !cooling(event))
-    if (candidate === undefined) {
-      // Everything enabled is cooling down: keep the waiting events sticky so
-      // the expired cooldown or the next unfocused moment surfaces them.
-      this.#sticky = new Map([...pool.entries()].filter(([, event]) => this.#isWaiting(event.kind)))
-      return
-    }
-    const waitingSessions = new Set(
-      ordered.filter(event => this.#isWaiting(event.kind) && this.enabledFor(config, event)).map(event => event.sessionId),
-    )
-    const waitingOthers = waitingSessions.has(candidate.sessionId) ? waitingSessions.size - 1 : waitingSessions.size
-    if (this.#isWaiting(candidate.kind)) this.#lastWaitingNotifyAt.set(candidate.sessionId, now)
-    pool.delete(candidate.sessionId)
-    this.#sticky = new Map([...pool.entries()].filter(([, event]) => this.#isWaiting(event.kind)))
-    const summary = this.#deps.sessions.list.getSnapshot().byId[candidate.sessionId]
-    const cwd = summary?.cwd
-    // The preview doubles as the llm-summary fallback when no fresh summary
-    // arrives, so both non-name modes carry it.
-    const preview = config.bodyMode !== 'session-name' ? this.#readPreview(candidate.sessionId) : undefined
-    this.#deps.channels.notify({
-      kind: candidate.kind,
-      sessionId: candidate.sessionId,
-      title: summary?.displayTitle ?? '',
-      workspace: cwd === undefined ? undefined : basenameOf(cwd),
-      ...(preview !== undefined && preview !== '' ? { preview } : {}),
-      bodyMode: config.bodyMode,
-      ...(waitingOthers > 0 ? { waitingOthers } : {}),
-    })
-  }
 
-  /** The turnOutline preview the platform computed for the session, if covered. */
-  #readPreview(sessionId: string): string {
-    const projection = this.#deps.sessions.list.getSnapshot().projectionsBySession?.[sessionId]
-    const turns = projection?.values?.turnOutline
-    return turns?.at(-1)?.response ?? ''
+    const candidate = due[0] ?? completions
+      .filter(event => this.#currentCompletion(event, config))
+      .sort((a, b) => PRIORITY[b.kind] - PRIORITY[a.kind])[0]
+    // Other due interactions were included in the merged notification too.
+    for (const event of due) {
+      event.lastSent = now
+      event.phase = event.phase === 'initial' ? 'repeat' : 'done'
+    }
+    this.#scheduleReminder()
+    if (candidate === undefined) return
+    const { sessionId, kind } = candidate
+    const waitingOthers = this.#waiting.size - (this.#waiting.has(sessionId) ? 1 : 0)
+    const summary = this.#deps.sessions.list.getSnapshot().byId[sessionId]
+    const turn = 'turn' in candidate ? candidate.turn : undefined
+    // Look up by the exact completed turn so a rapidly started next turn cannot
+    // erase this turn's reply preview during the debounce window.
+    const entry = this.#outlineEntry(sessionId, turn)
+    const preview = config.bodyMode !== 'session-name' && (turn === undefined || entry !== undefined)
+      ? entry?.response : undefined
+    this.#deps.channels.notify({
+      kind, sessionId,
+      title: summary?.displayTitle ?? '',
+      workspace: summary?.cwd === undefined ? undefined : basenameOf(summary.cwd),
+      ...(preview ? { preview } : {}),
+      bodyMode: config.bodyMode,
+      ...(config.bodyMode === 'llm-summary' && config.summaryModel && turn !== undefined ? { turn } : {}),
+      ...(waitingOthers > 0 ? { waitingOthers } : {}),
+    }, () => {
+      if (this.#done) return false
+      const current = this.config()
+      if (current.bodyMode !== config.bodyMode) return false
+      if (!('pendingKey' in candidate)) return this.#currentCompletion(candidate, current)
+      // Waiting reminders (approval/question/plan) stay current while the same
+      // interaction is still pending and delivery is still allowed.
+      const pending = this.#deps.status.getSnapshot().get(candidate.sessionId)?.pendingInteraction
+      return this.#canDeliver(current) && this.enabledFor(current, candidate) &&
+        pending !== undefined && pending.key === candidate.pendingKey &&
+        eventKindOfInteraction(pending.kind) === candidate.kind
+    })
   }
 
   enabledFor(config: NotifierConfig, event: NotifierEvent): boolean {

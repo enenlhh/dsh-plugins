@@ -3,7 +3,7 @@ import { createElement } from 'react'
 
 import { chimeKindFor, notificationPermission, previewAlertChime, requestNotificationPermission, sendTest, showNotification, withTimeout } from './notify.ts'
 import { playChime } from './audio.ts'
-import { SETTINGS_NS, notifierSettings, type NotifierSettingsScope } from './settings-scope.ts'
+import { SETTINGS_NS, notifierSettings } from './settings-scope.ts'
 import { SettingsSection, type SettingsSectionProps } from './settings.tsx'
 import { createTitleChannel } from './title.ts'
 import { CONTRIBUTION } from './contribution.ts'
@@ -34,10 +34,6 @@ export const inject = [
 
 /** How long a completion notification waits for the AI summary before falling back. */
 const SUMMARY_WAIT_MS = 6_000
-/** Transport cap for the immediate peek; the host answers it without waiting. */
-const SUMMARY_PEEK_MS = 2_000
-/** Client-side safety ceiling over the host's own long-poll cap. */
-const SUMMARY_OUTER_MS = 12_000
 
 export function apply(ctx: ClientContextLike): void {
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'dsh-lite-notify: dictionaries')
@@ -48,38 +44,30 @@ export function apply(ctx: ClientContextLike): void {
 
   const titleChannel = createTitleChannel()
   const channels: NotifierChannels = {
-    notify: dispatch => {
-      // AI summaries only apply to completion-shaped events and are worth a
-      // short wait; every other event notifies immediately.
-      const waitsForSummary = dispatch.bodyMode === 'llm-summary'
-        && (dispatch.kind === 'completed' || dispatch.kind === 'failed')
-      if (!waitsForSummary) {
-        showNotification(t, dispatch, navigate)
-      } else {
-        void (async () => {
-          const service = remoteService<{
-            getSummary(sessionId: string, minGeneration: number, maxWaitMs: number): Promise<{ ok: boolean; value?: SummaryEntry }>
-            setLocale(language: string): Promise<{ ok: boolean; value?: string }>
-          }>(ctx, 'remote:notifierState')
-          if (service === undefined) return showNotification(t, dispatch, navigate)
-          // Peek the current generation, then long-poll for a fresher one so the
-          // body describes the turn that just finished, not the previous one.
-          const peek = await withTimeout(service.getSummary(dispatch.sessionId, 1, 0), SUMMARY_PEEK_MS)
-          const baseGeneration = peek?.ok === true && peek.value !== undefined ? peek.value.generation : 0
-          const waited = await withTimeout(
-            service.getSummary(dispatch.sessionId, baseGeneration + 1, SUMMARY_WAIT_MS),
-            SUMMARY_OUTER_MS,
-          )
-          const fresh = waited?.ok === true ? waited.value : undefined
-          const text = fresh !== undefined && fresh.generation > baseGeneration && fresh.text !== '' ? fresh.text : undefined
-          showNotification(t, { ...dispatch, preview: text ?? dispatch.preview }, navigate)
-        })().catch(() => {
-          // A summary-fetch failure (e.g. unmounted mid-flight) must never lose
-          // the notification itself.
-          showNotification(t, dispatch, navigate)
-        })
-      }
+    notify: (dispatch, stillCurrent) => {
+      const { sessionId, turn } = dispatch
       if (settings.getSnapshot().value?.sound ?? true) playChime(chimeKindFor(dispatch.kind))
+      if (notificationPermission() !== 'granted') return
+      if (dispatch.bodyMode !== 'llm-summary' || turn === undefined ||
+        (dispatch.kind !== 'completed' && dispatch.kind !== 'failed')) {
+        showNotification(t, dispatch, navigate)
+        return
+      }
+      const service = remoteService<{
+        getSummary(sessionId: string, turn: number, maxWaitMs: number): Promise<{ ok: boolean; value?: SummaryEntry }>
+      }>(ctx, 'remote:notifierState')
+      if (!service) return showNotification(t, dispatch, navigate)
+      // One exact-turn request, including the transport in the wait budget.
+      // A late response cannot resurrect a read, muted or superseded event.
+      const request = async () => service.getSummary(sessionId, turn, SUMMARY_WAIT_MS)
+      // Give the host's own timeout budget a 1s transport margin so a structured
+      // timeout result can arrive before the client falls back on its own.
+      void withTimeout(request(), SUMMARY_WAIT_MS + 1_000).then(result => {
+        if (!stillCurrent()) return
+        const entry = result?.ok ? result.value : undefined
+        const text = entry?.sessionId === sessionId && entry.turn === turn ? entry.text : ''
+        showNotification(t, { ...dispatch, preview: text || dispatch.preview }, navigate)
+      })
     },
     setAttention: (active, count) => { titleChannel.update(active, count) },
   }

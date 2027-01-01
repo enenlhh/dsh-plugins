@@ -97,199 +97,175 @@ function normalizeConfig(raw) {
 	};
 }
 // src/host/summary.ts
-/**
-* The host-side AI summary engine (notification body mode `llm-summary`).
-*
-* On `turn/end` the engine reads the session's last assistant message and asks
-* the configured model for a one-line condensation. The client fetches the
-* result over the `notifierState` remote before notifying.
-*
-* Freshness contract (this is what makes the body describe the turn that just
-* finished rather than the previous one): every stored summary bumps a
-* per-session `generation`. The client first peeks the current generation,
-* then requests `generation >= peeked + 1`; the engine long-polls up to
-* `maxWaitMs` (capped at {@link MAX_WAIT_CAP_MS}) and returns the newest entry
-* with its generation either way, so the client can tell "fresh" from "stale"
-* and fall back to the reply preview when nothing fresh arrived.
-*
-* Everything degrades silently: without the `llm` service, without a
-* configured model, or on any stream failure no summary is stored and the
-* client falls back. A second `turn/end` that arrives while a summary is still
-* being generated is never dropped: it marks the session dirty and the engine
-* reruns once with the newest reply.
-*/
-const LLM_SERVICE = "llm";
-/** The source reply is capped before it leaves the host for the model. */
+/** Retain visible replies per (session, turn) with a short TTL. Generation runs on demand for an exact turn. */
 const SOURCE_CHAR_LIMIT = 4e3;
-/**
-* The built-in prompt when the user has not set one. Addressed to the user
-* personally (the notification speaks to them), not a third-person digest.
-*/
-/**
-* Built-in prompts per UI language (the summary follows the interface language
-* automatically; a custom prompt always wins and controls language itself).
-*/
-const DEFAULT_SUMMARY_PROMPT_ZH = "把这段 AI 助手的回复改写成一句直接说给用户本人听的通知：用\"你\"称呼用户，一句话告诉他结果或需要他知道的事。不超过 20 个字，只输出这一句话；自然直接，禁止客观转述，不加前缀、引号或解释。";
-const DEFAULT_SUMMARY_PROMPT_EN = "Rewrite this AI assistant reply as one short sentence addressed directly to the user: the outcome and anything they should know. Under 15 words; output only that sentence, natural and direct — no third-person phrasing, prefixes, quotes, or explanations.";
+const MAX_SESSIONS = 200;
+const MAX_WAIT_MS = 6e3;
+const SOURCE_TTL_MS = 6e4;
 const SUMMARY_MAX_TOKENS = 300;
-/** Long-poll ceiling regardless of what the client asks for. */
-const MAX_WAIT_CAP_MS = 8e3;
-const POLL_INTERVAL_MS = 250;
-/** LRU bound for stored summaries; the Map's insertion order is the recency order. */
-const MAX_SUMMARIES = 200;
-/** Latest text-bearing assistant message of the session; `''` when none. */
-function lastAssistantText(session) {
-	try {
-		const messages = session.deriveMessages();
-		for (let index = messages.length - 1; index >= 0; index -= 1) {
-			const message = messages[index];
-			if (message.role !== "assistant") continue;
-			const text = message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("");
-			if (text.trim() !== "") return text;
-		}
-	} catch {}
-	return "";
+function enabled(config) {
+	return config.enabled && config.bodyMode === "llm-summary" && config.summaryModel !== void 0 && (config.events.completed || config.events.failed);
 }
-async function summarize(llm, model, source, system) {
+function matches(reply, config) {
+	return enabled(config) && (reply.kind === void 0 || config.events[reply.kind]) && config.summaryModel.provider === reply.model.provider && config.summaryModel.model === reply.model.model && config.summaryPrompt === reply.prompt;
+}
+async function summarize(llm, reply, language, signal) {
 	const stream = llm.stream({
-		provider: model.provider,
-		model: model.model,
+		...reply.model,
 		messages: [{
 			role: "user",
 			content: [{
 				type: "text",
-				text: source.slice(0, SOURCE_CHAR_LIMIT)
+				text: reply.source
 			}]
 		}],
-		system,
-		maxTokens: SUMMARY_MAX_TOKENS
+		system: reply.prompt ?? (language === "en" ? "Rewrite this AI assistant reply as one short sentence addressed directly to the user: the outcome and anything they should know. Under 15 words; output only that sentence, natural and direct — no third-person phrasing, prefixes, quotes, or explanations." : "把这段 AI 助手的回复改写成一句直接说给用户本人听的通知：用\"你\"称呼用户，一句话告诉他结果或需要他知道的事。不超过 20 个字，只输出这一句话；自然直接，禁止客观转述，不加前缀、引号或解释。"),
+		maxTokens: SUMMARY_MAX_TOKENS,
+		signal
 	});
 	let text = "";
-	for await (const chunk of stream) if (chunk.type === "text-delta" && typeof chunk.text === "string") text += chunk.text;
-	else if (chunk.type === "finish" && chunk.reason !== void 0 && (chunk.reason.kind === "error" || chunk.reason.kind === "aborted")) throw new Error(chunk.reason.failure?.message ?? "summary stream failed");
+	for await (const chunk of stream) {
+		if (signal.aborted) return "";
+		if (chunk.type === "text-delta" && typeof chunk.text === "string") text += chunk.text;
+		if (chunk.type === "finish" && (chunk.reason?.kind === "error" || chunk.reason?.kind === "aborted")) return "";
+	}
 	return text.trim();
-}
-/** Resolve the effective prompt: the user's custom one wins over the built-in. */
-function effectivePrompt(config, language) {
-	const builtIn = language === "en" ? DEFAULT_SUMMARY_PROMPT_EN : DEFAULT_SUMMARY_PROMPT_ZH;
-	return config.summaryPrompt ?? builtIn;
 }
 var SummaryEngine = class {
 	#ctx;
 	#configRef;
-	#now;
-	#summaries = /* @__PURE__ */ new Map();
-	#generations = /* @__PURE__ */ new Map();
-	#inFlight = /* @__PURE__ */ new Set();
-	#dirty = /* @__PURE__ */ new Set();
+	#replies = /* @__PURE__ */ new Map();
 	#language = "zh";
-	constructor(ctx, configRef, now = Date.now) {
+	constructor(ctx, configRef) {
 		this.#ctx = ctx;
 		this.#configRef = configRef;
-		this.#now = now;
-		this.#install();
+		ctx.on("session/event", (session, event) => {
+			const id = session?.id;
+			if (typeof id === "string" && event) this.#observe(id, event);
+		});
+		ctx.on("loader/volatile-update", () => {
+			const config = this.#config();
+			for (const [id, reply] of this.#replies) if (!matches(reply, config)) this.#forget(id);
+		});
+		ctx.effect?.(() => () => {
+			for (const id of this.#replies.keys()) this.#forget(id);
+		}, "dsh-lite-notify: discard pending summaries");
 	}
-	/** The UI language summaries should be written in (defaults to Chinese). */
 	setLocale(language) {
-		this.#language = language === "en" ? "en" : "zh";
+		this.#language = language;
 	}
-	#readConfig() {
-		if (this.#configRef === void 0) return DEFAULT_CONFIG;
+	#config() {
 		try {
-			return normalizeConfig(this.#configRef.get());
+			return normalizeConfig(this.#configRef?.get());
 		} catch {
 			return DEFAULT_CONFIG;
 		}
 	}
-	#install() {
-		this.#ctx.on("session/event", (...args) => {
-			const session = args[0];
-			const event = args[1];
-			if (session === void 0 || typeof session.id !== "string" || typeof session.deriveMessages !== "function") return;
-			if (event === void 0 || event.type !== "turn/end") return;
-			this.#onTurnEnd(session);
-		});
+	#forget(id) {
+		const reply = this.#replies.get(id);
+		if (!reply) return;
+		this.#replies.delete(id);
+		clearTimeout(reply.expiry);
+		reply.controller?.abort();
+		reply.source = "";
 	}
-	#onTurnEnd(session) {
-		const config = this.#readConfig();
-		if (config.bodyMode !== "llm-summary" || config.summaryModel === void 0) return;
-		const sessionId = session.id;
-		if (this.#inFlight.has(sessionId)) {
-			this.#dirty.add(sessionId);
+	#forgetSession(sessionId) {
+		const prefix = `${sessionId}\n`;
+		for (const key of [...this.#replies.keys()]) if (key.startsWith(prefix)) this.#forget(key);
+	}
+	#observe(id, event) {
+		if (event.type === "turn/start") return;
+		if (event.type !== "assistant/message" && event.type !== "turn/end") return;
+		const turn = event.data?.turn;
+		const config = this.#config();
+		if (turn === void 0 || !Number.isSafeInteger(turn) || turn <= 0) return;
+		if (!enabled(config)) return this.#forgetSession(id);
+		const key = `${id}\n${turn}`;
+		const previous = this.#replies.get(key);
+		if (event.type === "assistant/message") {
+			const content = event.data?.message?.content;
+			if (!Array.isArray(content)) return;
+			const source = content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("").trim().slice(0, SOURCE_CHAR_LIMIT);
+			if (!source && previous !== void 0) return;
+			this.#forget(key);
+			if (!source) return;
+			this.#replies.set(key, {
+				turn,
+				source,
+				model: config.summaryModel,
+				prompt: config.summaryPrompt
+			});
+			if (this.#replies.size > MAX_SESSIONS) this.#forget(this.#replies.keys().next().value);
 			return;
 		}
-		this.#run(session);
+		const kind = event.data?.reason?.kind === "error" ? "failed" : "completed";
+		if (previous === void 0 || !config.events[kind] || !matches(previous, config)) return this.#forget(key);
+		previous.kind = kind;
+		clearTimeout(previous.expiry);
+		previous.expiry = setTimeout(() => {
+			if (this.#replies.get(key) === previous) this.#forget(key);
+		}, SOURCE_TTL_MS);
+		previous.expiry.unref();
 	}
-	async #run(session) {
-		const sessionId = session.id;
-		this.#inFlight.add(sessionId);
-		try {
-			do {
-				this.#dirty.delete(sessionId);
-				const source = lastAssistantText(session);
-				if (source === "") return;
-				const llm = this.#ctx.get(LLM_SERVICE);
-				if (llm === void 0 || typeof llm.stream !== "function") return;
-				const config = this.#readConfig();
-				if (config.summaryModel === void 0) return;
-				const text = await summarize(llm, config.summaryModel, source, effectivePrompt(config, this.#language));
-				if (text !== "") this.#store(sessionId, text);
-			} while (this.#dirty.has(sessionId));
-		} catch {} finally {
-			this.#inFlight.delete(sessionId);
-		}
-	}
-	#store(sessionId, text) {
-		const generation = (this.#generations.get(sessionId) ?? 0) + 1;
-		const entry = {
+	/** Cache hits return immediately. A zero budget is a read-only lookup. */
+	async getSummary(sessionId, turn, maxWaitMs) {
+		const empty = {
 			sessionId,
-			text,
-			at: this.#now(),
-			generation
+			turn,
+			text: "",
+			at: 0
 		};
-		this.#summaries.set(sessionId, entry);
-		this.#generations.set(sessionId, generation);
-		while (this.#summaries.size > MAX_SUMMARIES) {
-			const oldest = this.#summaries.keys().next().value;
-			if (oldest === void 0 || oldest === sessionId) break;
-			this.#summaries.delete(oldest);
-		}
+		const reply = this.#replies.get(`${sessionId}\n${turn}`);
+		if (!reply || reply.turn !== turn || !reply.kind || !matches(reply, this.#config())) return empty;
+		if (reply.result) return reply.result;
+		if (!Number.isFinite(maxWaitMs) || maxWaitMs <= 0) return empty;
+		if (!reply.work) reply.work = this.#generate(sessionId, reply, empty, Math.min(MAX_WAIT_MS, maxWaitMs));
+		return reply.work;
 	}
-	/**
-	* Return the session's newest summary once its generation reaches
-	* `minGeneration`, long-polling up to `maxWaitMs` (capped). On timeout the
-	* newest known entry is returned with its own generation, so the client can
-	* tell "fresh" from "stale" and fall back.
-	*/
-	async getSummary(sessionId, minGeneration, maxWaitMs) {
-		const deadline = this.#now() + Math.min(Math.max(maxWaitMs, 0), MAX_WAIT_CAP_MS);
-		for (;;) {
-			const entry = this.#summaries.get(sessionId);
-			const generation = this.#generations.get(sessionId) ?? 0;
-			if (entry !== void 0 && generation >= minGeneration) return entry;
-			if (this.#now() >= deadline) return entry ?? {
+	async #generate(sessionId, reply, empty, budget) {
+		const controller = new AbortController();
+		reply.controller = controller;
+		const timeout = setTimeout(() => controller.abort(), budget);
+		const aborted = new Promise((resolve) => {
+			controller.signal.addEventListener("abort", () => resolve(""), { once: true });
+		});
+		try {
+			const llm = this.#ctx.get("llm");
+			if (!llm || typeof llm.stream !== "function") return empty;
+			const task = summarize(llm, reply, this.#language, controller.signal);
+			const text = await Promise.race([task, aborted]);
+			if (!text || controller.signal.aborted || this.#replies.get(`${sessionId}\n${reply.turn}`) !== reply || !matches(reply, this.#config())) return empty;
+			reply.result = {
 				sessionId,
-				text: "",
-				at: 0,
-				generation
+				turn: reply.turn,
+				text,
+				at: Date.now()
 			};
-			await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+			reply.source = "";
+			return reply.result;
+		} catch {
+			return empty;
+		} finally {
+			clearTimeout(timeout);
+			if (!reply.result) reply.work = void 0;
+			if (reply.result) reply.source = "";
+			reply.controller = void 0;
 		}
 	}
 };
 // src/index.ts
 /**
 * Host half of the notifier bundle: the Config schema serves the settings
-* namespace, and the summary engine produces AI summaries for the client on
-* `turn/end`. The Client module owns every notification behavior.
+* namespace. The client asks for a particular turn only when ready to notify.
 */
 function apply(ctx, config) {
 	const engine = new SummaryEngine(ctx, config);
 	provideNotifierState(ctx, {
-		getSummary: (sessionId, minGeneration, maxWaitMs) => engine.getSummary(sessionId, minGeneration, maxWaitMs),
+		getSummary: (sessionId, turn, maxWaitMs) => engine.getSummary(sessionId, turn, maxWaitMs),
 		setLocale: (language) => {
-			engine.setLocale(language === "en" ? "en" : "zh");
-			return Promise.resolve({ language: language === "en" ? "en" : "zh" });
+			const selected = language === "en" ? "en" : "zh";
+			engine.setLocale(selected);
+			return Promise.resolve(selected);
 		}
 	});
 }
