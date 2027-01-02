@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
 ### 修复
 
 - 完成/失败提醒不再在对话还剩自动工作时发出：事件先挂起，投递前复核会话是否真正静默（未运行、收件箱无排队输入、没有已启用续行的活跃 goal、整棵子代理树空闲），静默后再发一条，正文与摘要取最后一个已完成回合。
@@ -41,3 +43,4 @@
 [Unreleased]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-lite-notify
 [0.1.0]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-lite-notify
 [0.1.1]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-lite-notify
+[0.1.2]: https://github.com/enenlhh/dsh-plugins/commits/main/dsh-lite-notify
