@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { DEBOUNCE_MS, WAITING_COOLDOWN_MS, NotifierStore, type NotifierChannels, type NotifierEnv } from '../../src/client/store.ts'
+import {
+  DEBOUNCE_MS, WAITING_COOLDOWN_MS, NotifierStore,
+  type GoalActivationRef, type GoalActivityChange, type NotifierChannels, type NotifierEnv, type NotifierGoalActivity,
+} from '../../src/client/store.ts'
 import { notifierSettings } from '../../src/client/settings-scope.ts'
-import type { SessionListStateLike, SessionStatusLike, SessionStatusSnapshotLike, SessionSummaryLike } from '../../src/client/types.ts'
+import type {
+  SessionListStateLike, SessionProjectionValuesLike, SessionStatusLike, SessionStatusSnapshotLike, SessionSummaryLike,
+} from '../../src/client/types.ts'
 
 function observable<T>(initial: T) {
   let value = initial
@@ -35,7 +40,11 @@ function snapshotOf(rows: Record<string, Partial<SessionStatusLike>>): SessionSt
 const APPROVAL_S1 = { key: 'k1', kind: 'approval', sessionId: 's1' }
 const QUESTION_S2 = { key: 'q1', kind: 'question', sessionId: 's2' }
 
-function harness(options: { formValue?: unknown; visible?: boolean } = {}) {
+function harness(options: {
+  formValue?: unknown
+  visible?: boolean
+  goals?: { read?: (sessionId: string) => Promise<GoalActivationRef | undefined> }
+} = {}) {
   const status = observable<SessionStatusSnapshotLike>(new Map())
   const list = observable<SessionListStateLike>({
     byId: {
@@ -70,11 +79,26 @@ function harness(options: { formValue?: unknown; visible?: boolean } = {}) {
   }
   const notified: Array<{ kind: string; sessionId: string; title: string; workspace?: string; waitingOthers?: number; preview?: string; bodyMode?: string }> = []
   const attention: Array<[boolean, number]> = []
+  const goalListeners: Array<(change: GoalActivityChange) => void> = []
+  const goalReads: string[] = []
+  const goalActivity: NotifierGoalActivity | undefined = options.goals === undefined ? undefined : {
+    read: sessionId => {
+      goalReads.push(sessionId)
+      return options.goals?.read?.(sessionId) ?? Promise.resolve(undefined)
+    },
+    subscribe: listener => {
+      goalListeners.push(listener)
+      return () => {}
+    },
+  }
   const channels: NotifierChannels = {
     notify: dispatch => { notified.push(dispatch) },
     setAttention: (active, count) => { attention.push([active, count]) },
   }
-  const store = new NotifierStore({ status, sessions: { list }, settings, channels, env })
+  const store = new NotifierStore({
+    status, sessions: { list }, settings, channels, env,
+    ...(goalActivity === undefined ? {} : { goals: goalActivity }),
+  })
   return {
     store,
     form,
@@ -83,6 +107,7 @@ function harness(options: { formValue?: unknown; visible?: boolean } = {}) {
     notified,
     attention,
     timers,
+    goalReads,
     setVisible(value: boolean): void { visible = value },
     advance(ms: number): void { nowMs += ms },
     tick(ms: number): void {
@@ -98,6 +123,23 @@ function harness(options: { formValue?: unknown; visible?: boolean } = {}) {
     },
     fireFocusChange(): void {
       for (const listener of [...focusListeners]) listener()
+    },
+    emitGoal(change: GoalActivityChange): void {
+      for (const listener of [...goalListeners]) listener(change)
+    },
+    setValues(sessionId: string, values: SessionProjectionValuesLike): void {
+      const previous = list.getSnapshot()
+      list.set({
+        ...previous,
+        projectionsBySession: {
+          ...previous.projectionsBySession,
+          [sessionId]: { values },
+        },
+      })
+    },
+    setRow(sessionId: string, row: SessionSummaryLike & { origin?: string; parentId?: string; running?: boolean }): void {
+      const previous = list.getSnapshot()
+      list.set({ ...previous, byId: { ...previous.byId, [sessionId]: row } })
     },
     fire(rows: Record<string, Partial<SessionStatusLike>>): void { status.set(snapshotOf(rows)) },
     flush(): void {
@@ -458,4 +500,147 @@ test('without completedTurn, an in-progress trailing turn with empty response is
   h.flush()
   assert.equal(h.notified.length, 1)
   assert.equal('turn' in h.notified[0]!, false, 'must not request summary for an uncompleted turn number')
+})
+
+test('a completion that arrives while the session is still running is held until it goes idle', () => {
+  const h = harness()
+  h.store.start()
+  h.fire({ s1: { completionUnread: true, running: true } })
+  h.tick(DEBOUNCE_MS * 3)
+  assert.equal(h.notified.length, 0)
+  assert.deepEqual(h.attention.at(-1), [false, 0], 'a running session must not flash as needing the user')
+  h.fire({ s1: { completionUnread: true, running: false } })
+  h.tick(DEBOUNCE_MS)
+  assert.deepEqual(h.notified.map(event => [event.kind, event.sessionId]), [['completed', 's1']])
+  assert.deepEqual(h.attention.at(-1), [true, 1])
+})
+
+test('a newer completed turn replaces the held one, and the notification uses the final turn', () => {
+  const h = harness()
+  const readingState = observable({ items: { s1: { completedTurn: 1 } } })
+  ;(h.status as unknown as Record<string, unknown>).reading = { state: readingState }
+  h.setValues('s1', { turnOutline: [
+    { turn: 1, response: '第一轮回复。' },
+    { turn: 2, response: '第二轮最终回复。' },
+  ] })
+  h.store.start()
+  h.fire({ s1: { completionUnread: true, running: true } })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  readingState.set({ items: { s1: { completedTurn: 2 } } })
+  h.fire({ s1: { completionUnread: true, running: true } })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  h.fire({ s1: { completionUnread: true, running: false } })
+  h.tick(DEBOUNCE_MS)
+  assert.equal(h.notified.length, 1)
+  assert.equal(h.notified[0]!.preview, '第二轮最终回复。', 'the held notification must describe the last completed turn')
+})
+
+test('queued input keeps a completion held until the inbox drains', () => {
+  const h = harness()
+  h.setValues('s1', { inbox: { 'next-turn': [{ id: 'm1' }] } })
+  h.store.start()
+  h.fire({ s1: { completionUnread: true } })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  h.setValues('s1', { inbox: { 'next-turn': [] } })
+  h.tick(DEBOUNCE_MS)
+  assert.deepEqual(h.notified.map(event => event.kind), ['completed'])
+})
+
+test('an armed active goal holds completion notifications until continuation stops', () => {
+  const h = harness({ goals: { read: async () => undefined } })
+  h.setValues('s1', { goal: { goal: { id: 'g1', revision: 1, phase: 'active' } } })
+  h.store.start()
+  h.emitGoal({ sessionId: 's1', goal: { id: 'g1', revision: 1, activation: 'armed' } })
+  h.fire({ s1: { completionUnread: true } })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  h.emitGoal({ sessionId: 's1', goal: { id: 'g1', revision: 1, activation: 'disarmed' } })
+  h.tick(DEBOUNCE_MS)
+  assert.deepEqual(h.notified.map(event => event.kind), ['completed'])
+})
+
+test('an unknown goal activation is read once; an armed result keeps holding and completion releases it', async () => {
+  let release: ((value: GoalActivationRef | undefined) => void) | undefined
+  const pending = new Promise<GoalActivationRef | undefined>(resolve => { release = resolve })
+  const h = harness({ goals: { read: () => pending } })
+  h.setValues('s1', { goal: { goal: { id: 'g1', revision: 1, phase: 'active' } } })
+  h.store.start()
+  h.fire({ s1: { completionUnread: true } })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  assert.deepEqual(h.goalReads, ['s1'])
+  release?.({ id: 'g1', revision: 1, activation: 'armed' })
+  await pending
+  await Promise.resolve()
+  h.tick(DEBOUNCE_MS)
+  assert.equal(h.notified.length, 0)
+  h.setValues('s1', { goal: { goal: { id: 'g1', revision: 2, phase: 'complete' } } })
+  h.tick(DEBOUNCE_MS)
+  assert.deepEqual(h.notified.map(event => event.kind), ['completed'])
+})
+
+test('an active but disarmed goal does not hold a completion', async () => {
+  const h = harness({ goals: { read: async () => ({ id: 'g1', revision: 1, activation: 'disarmed' }) } })
+  h.setValues('s1', { goal: { goal: { id: 'g1', revision: 1, phase: 'active' } } })
+  h.store.start()
+  h.fire({ s1: { completionUnread: true } })
+  await Promise.resolve()
+  await Promise.resolve()
+  h.tick(DEBOUNCE_MS)
+  assert.deepEqual(h.notified.map(event => event.kind), ['completed'])
+})
+
+test('subagent sessions never notify on their own, and the root waits for its whole tree', () => {
+  const h = harness()
+  h.setRow('c1', { id: 'c1', displayTitle: 'agent-1', origin: 'subagent', parentId: 's1', running: true })
+  h.setRow('c2', { id: 'c2', displayTitle: 'agent-1/checker', origin: 'subagent', parentId: 'c1', running: true })
+  h.store.start()
+  h.fire({
+    s1: { completionUnread: true },
+    c1: { completionUnread: true, running: true },
+    c2: { completionUnread: true, running: true },
+  })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  h.fire({
+    s1: { completionUnread: true },
+    c1: { completionUnread: true, running: false },
+    c2: { completionUnread: true, running: true },
+  })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  h.fire({
+    s1: { completionUnread: true },
+    c1: { completionUnread: true, running: false },
+    c2: { completionUnread: true, running: false },
+  })
+  h.tick(DEBOUNCE_MS)
+  assert.deepEqual(h.notified.map(event => [event.kind, event.sessionId]), [['completed', 's1']])
+})
+
+test('a subagent completion alone never flashes the title or notifies', () => {
+  const h = harness()
+  h.setRow('c1', { id: 'c1', displayTitle: 'agent-1', origin: 'subagent', parentId: 's1' })
+  h.store.start()
+  h.fire({ c1: { completionUnread: true } })
+  h.tick(DEBOUNCE_MS * 2)
+  assert.equal(h.notified.length, 0)
+  assert.deepEqual(h.attention.at(-1), [false, 0])
+})
+
+test('returning to the window cancels a held completion', () => {
+  const h = harness()
+  h.store.start()
+  h.fire({ s1: { completionUnread: true, running: true } })
+  h.tick(DEBOUNCE_MS)
+  h.setVisible(true)
+  h.fireFocusChange()
+  h.setVisible(false)
+  h.fireFocusChange()
+  h.fire({ s1: { completionUnread: true, running: false } })
+  h.tick(DEBOUNCE_MS)
+  assert.equal(h.notified.length, 0)
 })

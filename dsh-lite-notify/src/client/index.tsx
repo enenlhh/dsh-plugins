@@ -9,7 +9,7 @@ import { createTitleChannel } from './title.ts'
 import { CONTRIBUTION } from './contribution.ts'
 import { remoteService } from './remote.ts'
 import type { SummaryEntry } from '../shared/rpc.ts'
-import { NotifierStore, type NotifierChannels, type NotifierEnv } from './store.ts'
+import { NotifierStore, type GoalActivationRef, type NotifierChannels, type NotifierEnv, type NotifierGoalActivity } from './store.ts'
 import { en, LOCALE_NS, zh } from './locales.ts'
 import type { ClientContextLike, ModelCatalogLike } from './types.ts'
 
@@ -93,7 +93,48 @@ export function apply(ctx: ClientContextLike): void {
     },
   }
 
-  const store = new NotifierStore({ status: ctx.uiSession.sessionStatus, sessions: ctx.sessions, settings, channels, env })
+  // Goal continuation is optional: a profile without the goal plugin simply has
+  // no automatic rounds to wait for. The live activation is process-local and
+  // therefore read through the goal Remote rather than the durable projection.
+  const goals = ((): NotifierGoalActivity | undefined => {
+    const remote = remoteService<{
+      get(sessionId: string): Promise<{ ok: boolean; value?: GoalActivationRef }>
+    }>(ctx, 'remote:goals')
+    const on = ctx.remote.$on?.bind(ctx.remote)
+    if (remote === undefined || typeof remote.get !== 'function' || on === undefined) return undefined
+    return {
+      read: async (sessionId) => {
+        try {
+          const result = await remote.get(sessionId)
+          return result?.ok === true ? result.value : undefined
+        } catch {
+          return undefined
+        }
+      },
+      subscribe: listener => on('goal/activation-changed', (payload: unknown) => {
+        if (payload === null || typeof payload !== 'object') return
+        const event = payload as { sessionId?: unknown; goal?: unknown }
+        if (typeof event.sessionId !== 'string') return
+        const raw = event.goal
+        if (raw === null || typeof raw !== 'object') {
+          listener({ sessionId: event.sessionId })
+          return
+        }
+        const goal = raw as { id?: unknown; revision?: unknown; activation?: unknown }
+        if (typeof goal.id !== 'string' || typeof goal.revision !== 'number' ||
+          (goal.activation !== 'armed' && goal.activation !== 'disarmed')) return
+        listener({
+          sessionId: event.sessionId,
+          goal: { id: goal.id, revision: goal.revision, activation: goal.activation },
+        })
+      }),
+    }
+  })()
+
+  const store = new NotifierStore({
+    status: ctx.uiSession.sessionStatus, sessions: ctx.sessions, settings, channels, env,
+    ...(goals === undefined ? {} : { goals }),
+  })
   ctx.effect(() => store.start(), 'dsh-lite-notify: session status watch')
   ctx.effect(() => () => { titleChannel.dispose() }, 'dsh-lite-notify: title flash')
 

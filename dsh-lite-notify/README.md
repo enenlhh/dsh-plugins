@@ -14,19 +14,22 @@ English summary is provided at the bottom of this file.
 |---|---|---|---|
 | 等待批准 | 工具权限确认等待你操作（approval） | 高 | 开 |
 | 提问 / 计划确认 | `ask_user_question`、计划评审、或其他待交互请求 | 高 | 开 |
-| 任务失败 | 最新未读的回合以执行错误结束 | 高 | 开 |
-| 任务完成 | 回合结束且没人读过（含"人不在时完成"） | 低 | 开 |
+| 任务失败 | 会话真正停下来，且最新未读回合以执行错误结束 | 高 | 开 |
+| 任务完成 | 会话真正停下来且没人读过（含"人不在时完成"） | 低 | 开 |
 
-数据源是 DSH Web 客户端的 `uiSession:sessionStatus` 状态表（运行状态、最高优先级待交互、完成未读、失败标记），全部由官方 `dsh-client-ui-session-status` 提供，会话名和回复预览都在本地处理。仅在启用 AI 总结且需要投递完成或失败的系统通知时，插件才会请求所选模型。
+「真正停下来」的含义：会话没有在运行、收件箱没有排队输入、没有已启用自动续行的活跃 goal，并且整棵子代理树都已空闲。某个回合结束但对话还会自动往下走时，完成/失败提醒先挂起，等最终静默后再发一条，正文取最后一个已完成回合；子代理的子会话不单独发完成通知，它们发起的审批/提问仍会提醒。
+
+数据源是 DSH Web 客户端的 `uiSession:sessionStatus` 状态表（运行状态、最高优先级待交互、完成未读、失败标记），由官方 `dsh-client-ui-session-status` 提供；排队输入、goal 阶段和子代理父子关系读取客户端会话列表的投影，goal 的进程内续行开关在存在 goal 插件时通过其 Remote 读取（goal 插件缺失时没有自动续行可等）。会话名和回复预览都在本地处理。仅在启用 AI 总结且需要投递完成或失败的系统通知时，插件才会请求所选模型。
 
 ## 防打扰设计
 
 - **失焦才通知**（默认）：`document.visibilityState` + `window.hasFocus()` 判定；可在设置中改为"总是"。
 - **合并去重**：同一波事件只发一条通知，等待你的事件优先于完成事件。
 - **等待事件不丢**：审批/提问在你盯着窗口时到达不会消失——你离开窗口的那一刻补发，通知正文注明"另有 N 个会话在等待处理"。
+- **结束才提醒**：完成/失败事件先按"整棵树静默"复核；运行中、有排队输入、goal 会在下一轮自动继续、或仍有子代理在跑都不算结束，事件继续挂起，回到窗口会取消挂起的提醒。
 - **重试风暴冷却**：同一会话的等待提醒有 60 秒冷却，审批被反复触发不会轰炸；冷却结束后，同一请求仍在等待时会再提醒一次。已处理的请求会从待发队列移除。
 - **事件过滤**：四类事件可独立开关。
-- **短防抖**：800ms 内的事件合并为一个突发再投递，多个 subagent 同时收尾不会轰炸。
+- **短防抖**：800ms 内的事件合并为一个突发再投递，连续回合与批量收尾不会轰炸。
 - **点击通知跳回窗口**：点击系统通知直接聚焦 DSH 窗口。
 
 ## 提醒渠道
@@ -69,6 +72,7 @@ English summary is provided at the bottom of this file.
 
 - **失焦判定是窗口级的**：完成/失败类事件在窗口聚焦期间发生则直接跳过，不会在你离开后补发。侧边栏的未读标记仍然会显示这些会话。
 - **"标记为未读"也会触发"任务完成"通知**：状态表不区分手动标记与真实完成，手动标记属于低频操作，文案按最常见的真实完成设计。
+- **完成判定的订阅范围**：排队输入来自 `inbox` 投影，goal 续行开关来自 goal 插件的进程内激活状态，子代理树来自会话列表的 `origin`/`parentId`。缺少这些服务的 profile 会退化为只看会话运行状态；子代理的完成计数不单独提醒，标题闪烁同样只统计根会话。
 - **回复预览的覆盖范围**：预览来自平台投影，只覆盖本连接覆盖过的会话；冷会话自动回退到"会话名"。
 - **AI 总结的边界**：未配置模型、模型调用失败或超时会自动回退；宿主会在内存中暂存本轮可见回复的开头。回复按「会话 + 回合」暂存，回合结束后最多保留 60 秒；连续紧接的下一回合不会提前清掉刚完成轮的摘要或本轮预览。手动中止、达到最大输出长度等非 `error` 结束按平台状态表规则归入「任务完成」提醒。
 - **面板遮挡**：设置等面板盖住会话视图时，平台照常确认已读，该次完成不会提醒（平台确认机制的限制）。
@@ -123,4 +127,4 @@ MIT License，Copyright (c) 2026 Honghao Lai，见 [LICENSE](./LICENSE)。
 
 ## English summary
 
-**Lite Notify (`dsh-lite-notify`)** reminds you when any DSH session finishes, fails, or waits for your approval or answer — via system notification, a synthesized chime (distinct tones for done vs. needs-you), and a flashing `🔔 N · title` document title. Silent while the window is visible and focused (default `unfocused` condition); waiting-for-you events stay sticky and surface the moment you leave. Per-event toggles, burst merging with waiting-for-you priority, a per-session cooldown against approval retry storms, and click-to-focus notifications. Session names and previews stay local. Optional AI summaries send up to 4,000 characters of the matching reply to your chosen model only for eligible completion or failure notifications. Disabling reminders stops new summary calls. Events (completed/failed/approval/question), condition, and channels are configurable in the plugin row settings. Install with `github:enenlhh/dsh-plugins#path:/dsh-lite-notify`. MIT © Honghao Lai.
+**Lite Notify (`dsh-lite-notify`)** reminds you when any DSH session finishes, fails, or waits for your approval or answer — via system notification, a synthesized chime (distinct tones for done vs. needs-you), and a flashing `🔔 N · title` document title. A completion counts only once the conversation is truly quiescent: not running, empty inbox, no armed active goal, and its whole subagent tree idle; subagent children never notify on their own. Silent while the window is visible and focused (default `unfocused` condition); waiting-for-you events stay sticky and surface the moment you leave. Per-event toggles, burst merging with waiting-for-you priority, a per-session cooldown against approval retry storms, and click-to-focus notifications. Session names and previews stay local. Optional AI summaries send up to 4,000 characters of the matching reply to your chosen model only for eligible completion or failure notifications. Disabling reminders stops new summary calls. Events (completed/failed/approval/question), condition, and channels are configurable in the plugin row settings. Install with `github:enenlhh/dsh-plugins#path:/dsh-lite-notify`. MIT © Honghao Lai.

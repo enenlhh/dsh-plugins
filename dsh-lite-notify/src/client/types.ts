@@ -55,17 +55,45 @@ export interface SessionSummaryLike {
 }
 
 export interface SessionListStateLike {
-  readonly byId: Readonly<Record<string, SessionSummaryLike>>
+  readonly byId: Readonly<Record<string, SessionSummaryLike & SessionLineageLike>>
   /**
    * Full attached-session projection values; `turnOutline` carries the ≤120
    * character last-reply preview. Absent for sessions this connection never
    * covered (the summary list rows exclude it by contract).
    */
   readonly projectionsBySession?: Readonly<Record<string, {
-    readonly values?: {
-      readonly turnOutline?: ReadonlyArray<{ readonly turn: number; readonly response: string }>
-    }
+    readonly values?: SessionProjectionValuesLike
   }>>
+}
+
+/** Durable pending input reconstructed from the agent inbox projection. */
+export interface SessionInboxValuesLike {
+  readonly 'next-turn'?: ReadonlyArray<unknown>
+  readonly 'next-step'?: ReadonlyArray<unknown>
+}
+
+/** Durable goal value; live continuation activation is deliberately absent. */
+export interface SessionGoalValuesLike {
+  readonly goal?: {
+    readonly id: string
+    readonly revision: number
+    readonly phase: string
+  }
+}
+
+/** Projection values the notifier reads from a session summary or an attached session. */
+export interface SessionProjectionValuesLike {
+  readonly turnOutline?: ReadonlyArray<{ readonly turn: number; readonly response: string }>
+  readonly inbox?: SessionInboxValuesLike
+  readonly goal?: SessionGoalValuesLike | null
+}
+
+/** Session summary row fields used to exclude subagent children and walk the delegation tree. */
+export interface SessionLineageLike {
+  readonly origin?: string
+  readonly parentId?: string
+  readonly running?: boolean
+  readonly projectionValues?: SessionProjectionValuesLike
 }
 
 /** The `sessions` Controller service face the notifier reads. */
@@ -137,7 +165,11 @@ export interface ClientContextLike {
   slots: SlotRegistryLike
   configForms: { get(namespace: string): ConfigFormLike<unknown> }
   /** The client RPC transport; `$mount` installs this plugin's own contribution. */
-  remote: { $mount(contribution: unknown): Promise<() => void> }
+  remote: {
+    $mount(contribution: unknown): Promise<() => void>
+    /** Subscribe to a Host-emitted Remote event when the transport exposes it. */
+    $on?(event: string, handler: (...args: unknown[]) => void): () => void
+  }
   uiSession: UiSessionLike
   sessions: SessionsLike
   /** Present in the standard web client; declared only in the settings-phase inject. */

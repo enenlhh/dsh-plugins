@@ -957,6 +957,9 @@ window.__ModuleLoader__.load({
 			#previous = /* @__PURE__ */ new Map();
 			#completions = /* @__PURE__ */ new Map();
 			#waiting = /* @__PURE__ */ new Map();
+			#goalActivation = /* @__PURE__ */ new Map();
+			#goalReads = /* @__PURE__ */ new Set();
+			#attention;
 			#cancelFlush;
 			#cancelReminder;
 			#disposers = [];
@@ -965,10 +968,13 @@ window.__ModuleLoader__.load({
 				this.#deps = deps;
 			}
 			start() {
-				const { status, settings, env } = this.#deps;
+				const { status, settings, env, sessions, goals } = this.#deps;
 				this.#disposers = [
 					status.subscribe(() => {
 						this.onStatus(false);
+					}),
+					sessions.list.subscribe(() => {
+						this.onList();
 					}),
 					settings.subscribe(() => {
 						this.refresh();
@@ -981,6 +987,9 @@ window.__ModuleLoader__.load({
 				if (reading) this.#disposers.push(reading.subscribe(() => {
 					this.onStatus(false);
 				}));
+				if (goals) this.#disposers.push(goals.subscribe((change) => {
+					this.#onGoalChange(change);
+				}));
 				this.onStatus(true);
 				return () => {
 					this.dispose();
@@ -990,6 +999,7 @@ window.__ModuleLoader__.load({
 				if (this.#done) return;
 				const config = this.config();
 				for (const [id, event] of this.#completions) if (!this.#canDeliver(config) || !this.enabledFor(config, event)) this.#completions.delete(id);
+				if (this.#completions.size > 0) this.#scheduleFlush();
 				if (this.#syncWaiting(config)) this.#scheduleFlush();
 				this.#scheduleReminder();
 				this.publishAttention();
@@ -1003,6 +1013,9 @@ window.__ModuleLoader__.load({
 				this.#disposers = [];
 				this.#completions.clear();
 				this.#waiting.clear();
+				this.#goalActivation.clear();
+				this.#goalReads.clear();
+				this.#attention = void 0;
 				this.#deps.channels.setAttention(false, 0);
 			}
 			config() {
@@ -1039,9 +1052,11 @@ window.__ModuleLoader__.load({
 				const events = diffFacts(this.#previous, next, { baseline });
 				this.#previous = next;
 				const config = this.config();
+				const list = this.#deps.sessions.list.getSnapshot();
 				this.#syncWaiting(config);
 				for (const event of events) {
 					if (event.kind !== "completed" && event.kind !== "failed") continue;
+					if (list.byId[event.sessionId]?.origin === "subagent") continue;
 					if (this.#canDeliver(config) && this.enabledFor(config, event)) {
 						const turn = this.#turn(event.sessionId, next.get(event.sessionId));
 						this.#completions.set(event.sessionId, {
@@ -1050,9 +1065,110 @@ window.__ModuleLoader__.load({
 						});
 					}
 				}
-				if (events.length > 0) this.#scheduleFlush();
+				if (events.length > 0 || this.#completions.size > 0) this.#scheduleFlush();
 				this.#scheduleReminder();
 				this.publishAttention();
+			}
+			/** The session list carries the inbox, goal and delegation facts quiescence depends on. */
+			onList() {
+				if (this.#done) return;
+				if (this.#completions.size > 0) {
+					const config = this.config();
+					for (const event of this.#completions.values()) if (this.#currentCompletion(event, config) && this.#settled(event.sessionId)) {
+						this.#scheduleFlush();
+						break;
+					}
+				}
+				this.publishAttention();
+			}
+			#onGoalChange(change) {
+				if (this.#done) return;
+				if (change.goal === void 0) this.#goalActivation.delete(change.sessionId);
+				else this.#goalActivation.set(change.sessionId, change.goal);
+				if (this.#completions.size > 0) this.#scheduleFlush();
+				this.publishAttention();
+			}
+			#projectionValues(sessionId, list) {
+				return list.projectionsBySession?.[sessionId]?.values ?? list.byId[sessionId]?.projectionValues;
+			}
+			/** Queued input (user, goal round, or a delivered subagent result) is still work to run. */
+			#hasQueuedInput(sessionId, list) {
+				const inbox = this.#projectionValues(sessionId, list)?.inbox;
+				if (inbox === void 0 || inbox === null) return false;
+				return (inbox["next-turn"]?.length ?? 0) + (inbox["next-step"]?.length ?? 0) > 0;
+			}
+			/**
+			* An active goal continues automatically only while its live process-local
+			* activation is `armed`. The durable projection carries the exact ref; the
+			* optional goal face answers the live activation and forwards changes.
+			*/
+			#goalContinuing(sessionId, list) {
+				const goal = this.#projectionValues(sessionId, list)?.goal?.goal;
+				if (goal === void 0 || goal.phase !== "active") return false;
+				if (typeof goal.id !== "string" || typeof goal.revision !== "number") return false;
+				const cached = this.#goalActivation.get(sessionId);
+				if (cached !== void 0 && cached.id === goal.id && cached.revision === goal.revision) return cached.activation === "armed";
+				const goals = this.#deps.goals;
+				if (goals === void 0) return false;
+				if (!this.#goalReads.has(sessionId)) {
+					this.#goalReads.add(sessionId);
+					const fallback = {
+						id: goal.id,
+						revision: goal.revision,
+						activation: "disarmed"
+					};
+					const settle = (result) => {
+						if (this.#done) return;
+						this.#goalReads.delete(sessionId);
+						this.#goalActivation.set(sessionId, result ?? fallback);
+						if (this.#completions.size > 0) this.#scheduleFlush();
+						this.publishAttention();
+					};
+					let pending;
+					try {
+						pending = goals.read(sessionId);
+					} catch {
+						pending = Promise.resolve(void 0);
+					}
+					pending.then(settle, () => {
+						settle(void 0);
+					});
+				}
+				return true;
+			}
+			/** Subagent sessions whose direct or indirect creator is this session. */
+			#descendants(rootId, list) {
+				const children = /* @__PURE__ */ new Map();
+				for (const row of Object.values(list.byId)) {
+					if (row.origin !== "subagent" || typeof row.parentId !== "string") continue;
+					const group = children.get(row.parentId);
+					if (group === void 0) children.set(row.parentId, [row.id]);
+					else group.push(row.id);
+				}
+				const seen = /* @__PURE__ */ new Set();
+				const stack = [...children.get(rootId) ?? []];
+				while (stack.length > 0) {
+					const id = stack.pop();
+					if (seen.has(id)) continue;
+					seen.add(id);
+					stack.push(...children.get(id) ?? []);
+				}
+				return seen;
+			}
+			/** Anything that will still run or already runs makes one session non-quiescent. */
+			#sessionBusy(sessionId, list) {
+				const status = this.#deps.status.getSnapshot().get(sessionId);
+				const row = list.byId[sessionId];
+				if ((status?.running ?? row?.running) === true) return true;
+				if (this.#hasQueuedInput(sessionId, list)) return true;
+				return this.#goalContinuing(sessionId, list);
+			}
+			/** A completion is due only when the conversation and its whole subagent tree are quiescent. */
+			#settled(sessionId) {
+				const list = this.#deps.sessions.list.getSnapshot();
+				if (this.#sessionBusy(sessionId, list)) return false;
+				for (const child of this.#descendants(sessionId, list)) if (this.#sessionBusy(child, list)) return false;
+				return true;
 			}
 			/** One state machine per live interaction. A replacement inherits the
 			* session's cooldown. An answer or departure removes it entirely. */
@@ -1107,6 +1223,7 @@ window.__ModuleLoader__.load({
 					this.#completions.clear();
 					this.#scheduleReminder();
 				} else if (this.#waiting.size > 0) this.flush();
+				else if (this.#completions.size > 0) this.#scheduleFlush();
 				this.publishAttention();
 			}
 			#currentCompletion(event, config) {
@@ -1121,9 +1238,19 @@ window.__ModuleLoader__.load({
 				this.#cancelFlush?.();
 				this.#cancelFlush = void 0;
 				const config = this.config();
-				const completions = [...this.#completions.values()];
+				if (!this.#canDeliver(config)) {
+					this.#completions.clear();
+					return;
+				}
+				const ready = [];
+				const held = /* @__PURE__ */ new Map();
+				for (const event of this.#completions.values()) {
+					if (!this.#currentCompletion(event, config)) continue;
+					if (this.#settled(event.sessionId)) ready.push(event);
+					else held.set(event.sessionId, event);
+				}
 				this.#completions.clear();
-				if (!this.#canDeliver(config)) return;
+				for (const [id, event] of held) this.#completions.set(id, event);
 				const now = this.#deps.env.now();
 				const status = this.#deps.status.getSnapshot();
 				const due = [];
@@ -1132,7 +1259,7 @@ window.__ModuleLoader__.load({
 					if (current?.key !== event.pendingKey || eventKindOfInteraction(current.kind) !== event.kind || !this.enabledFor(config, event)) this.#waiting.delete(id);
 					else if (event.phase !== "done" && (event.lastSent === void 0 || now - event.lastSent >= 6e4)) due.push(event);
 				}
-				const candidate = due[0] ?? completions.filter((event) => this.#currentCompletion(event, config)).sort((a, b) => PRIORITY[b.kind] - PRIORITY[a.kind])[0];
+				const candidate = due[0] ?? ready.sort((a, b) => PRIORITY[b.kind] - PRIORITY[a.kind])[0];
 				for (const event of due) {
 					event.lastSent = now;
 					event.phase = event.phase === "initial" ? "repeat" : "done";
@@ -1175,13 +1302,17 @@ window.__ModuleLoader__.load({
 			publishAttention() {
 				if (this.#done) return;
 				const config = this.config();
+				const list = this.#deps.sessions.list.getSnapshot();
 				let count = 0;
-				for (const facts of this.#previous.values()) if (facts.unread && (facts.failed ? config.events.failed : config.events.completed)) count += 1;
-				else if (facts.pendingKey !== void 0 && this.enabledFor(config, {
+				for (const [sessionId, facts] of this.#previous) if (facts.unread && (facts.failed ? config.events.failed : config.events.completed)) {
+					if (list.byId[sessionId]?.origin !== "subagent" && this.#settled(sessionId)) count += 1;
+				} else if (facts.pendingKey !== void 0 && this.enabledFor(config, {
 					kind: eventKindOfInteraction(facts.pendingKind),
-					sessionId: ""
+					sessionId
 				})) count += 1;
 				const active = config.enabled && config.titleFlash && count > 0 && (config.condition === "always" || !this.#deps.env.viewVisible());
+				if (this.#attention !== void 0 && this.#attention[0] === active && this.#attention[1] === count) return;
+				this.#attention = [active, count];
 				this.#deps.channels.setAttention(active, count);
 			}
 		};
@@ -1331,57 +1462,95 @@ window.__ModuleLoader__.load({
 			let navigate;
 			const settings = notifierSettings(ctx.configForms.get(SETTINGS_NS));
 			const titleChannel = createTitleChannel();
+			const channels = {
+				notify: (dispatch, stillCurrent) => {
+					const { sessionId, turn } = dispatch;
+					if (settings.getSnapshot().value?.sound ?? true) playChime(chimeKindFor(dispatch.kind));
+					if (notificationPermission() !== "granted") return;
+					if (dispatch.bodyMode !== "llm-summary" || turn === void 0 || dispatch.kind !== "completed" && dispatch.kind !== "failed") {
+						showNotification(t, dispatch, navigate);
+						return;
+					}
+					const service = remoteService(ctx, "remote:notifierState");
+					if (!service) return showNotification(t, dispatch, navigate);
+					const request = async () => service.getSummary(sessionId, turn, SUMMARY_WAIT_MS);
+					withTimeout(request(), 7e3).then((result) => {
+						if (!stillCurrent()) return;
+						const entry = result?.ok ? result.value : void 0;
+						const text = entry?.sessionId === sessionId && entry.turn === turn ? entry.text : "";
+						showNotification(t, {
+							...dispatch,
+							preview: text || dispatch.preview
+						}, navigate);
+					});
+				},
+				setAttention: (active, count) => {
+					titleChannel.update(active, count);
+				}
+			};
+			const env = {
+				now: () => Date.now(),
+				viewVisible: () => typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus(),
+				schedule: (callback, ms) => {
+					const handle = setTimeout(callback, ms);
+					return () => {
+						clearTimeout(handle);
+					};
+				},
+				onFocusChange: (callback) => {
+					if (typeof document === "undefined") return () => {};
+					document.addEventListener("visibilitychange", callback);
+					window.addEventListener("focus", callback);
+					window.addEventListener("blur", callback);
+					return () => {
+						document.removeEventListener("visibilitychange", callback);
+						window.removeEventListener("focus", callback);
+						window.removeEventListener("blur", callback);
+					};
+				}
+			};
+			const goals = (() => {
+				const remote = remoteService(ctx, "remote:goals");
+				const on = ctx.remote.$on?.bind(ctx.remote);
+				if (remote === void 0 || typeof remote.get !== "function" || on === void 0) return void 0;
+				return {
+					read: async (sessionId) => {
+						try {
+							const result = await remote.get(sessionId);
+							return result?.ok === true ? result.value : void 0;
+						} catch {
+							return;
+						}
+					},
+					subscribe: (listener) => on("goal/activation-changed", (payload) => {
+						if (payload === null || typeof payload !== "object") return;
+						const event = payload;
+						if (typeof event.sessionId !== "string") return;
+						const raw = event.goal;
+						if (raw === null || typeof raw !== "object") {
+							listener({ sessionId: event.sessionId });
+							return;
+						}
+						const goal = raw;
+						if (typeof goal.id !== "string" || typeof goal.revision !== "number" || goal.activation !== "armed" && goal.activation !== "disarmed") return;
+						listener({
+							sessionId: event.sessionId,
+							goal: {
+								id: goal.id,
+								revision: goal.revision,
+								activation: goal.activation
+							}
+						});
+					})
+				};
+			})();
 			const store = new NotifierStore({
 				status: ctx.uiSession.sessionStatus,
 				sessions: ctx.sessions,
 				settings,
-				channels: {
-					notify: (dispatch, stillCurrent) => {
-						const { sessionId, turn } = dispatch;
-						if (settings.getSnapshot().value?.sound ?? true) playChime(chimeKindFor(dispatch.kind));
-						if (notificationPermission() !== "granted") return;
-						if (dispatch.bodyMode !== "llm-summary" || turn === void 0 || dispatch.kind !== "completed" && dispatch.kind !== "failed") {
-							showNotification(t, dispatch, navigate);
-							return;
-						}
-						const service = remoteService(ctx, "remote:notifierState");
-						if (!service) return showNotification(t, dispatch, navigate);
-						const request = async () => service.getSummary(sessionId, turn, SUMMARY_WAIT_MS);
-						withTimeout(request(), 7e3).then((result) => {
-							if (!stillCurrent()) return;
-							const entry = result?.ok ? result.value : void 0;
-							const text = entry?.sessionId === sessionId && entry.turn === turn ? entry.text : "";
-							showNotification(t, {
-								...dispatch,
-								preview: text || dispatch.preview
-							}, navigate);
-						});
-					},
-					setAttention: (active, count) => {
-						titleChannel.update(active, count);
-					}
-				},
-				env: {
-					now: () => Date.now(),
-					viewVisible: () => typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus(),
-					schedule: (callback, ms) => {
-						const handle = setTimeout(callback, ms);
-						return () => {
-							clearTimeout(handle);
-						};
-					},
-					onFocusChange: (callback) => {
-						if (typeof document === "undefined") return () => {};
-						document.addEventListener("visibilitychange", callback);
-						window.addEventListener("focus", callback);
-						window.addEventListener("blur", callback);
-						return () => {
-							document.removeEventListener("visibilitychange", callback);
-							window.removeEventListener("focus", callback);
-							window.removeEventListener("blur", callback);
-						};
-					}
-				}
+				channels,
+				env,
+				...goals === void 0 ? {} : { goals }
 			});
 			ctx.effect(() => store.start(), "dsh-lite-notify: session status watch");
 			ctx.effect(() => () => {

@@ -16,7 +16,7 @@
  */
 import { diffFacts, eventKindOfInteraction, factsOf, PRIORITY, type NotifierEvent, type NotifierEventKind, type SessionFacts } from './diff.ts'
 import { DEFAULT_CONFIG, type NotifierConfig } from '../shared/config.ts'
-import type { SessionStatusTableLike, SessionsLike } from './types.ts'
+import type { SessionListStateLike, SessionProjectionValuesLike, SessionStatusTableLike, SessionsLike } from './types.ts'
 import type { NotifierSettingsScope } from './settings-scope.ts'
 
 /** Quiet window that merges bursts of events into one notification. */
@@ -24,6 +24,31 @@ export const DEBOUNCE_MS = 800
 
 /** Per-session quiet window between waiting-for-you notifications. */
 export const WAITING_COOLDOWN_MS = 60_000
+
+export type GoalActivation = 'armed' | 'disarmed'
+
+/** Live process-local continuation state of one exact durable goal revision. */
+export interface GoalActivationRef {
+  readonly id: string
+  readonly revision: number
+  readonly activation: GoalActivation
+}
+
+/** One live activation edge; `goal` is absent when the session has no current goal. */
+export interface GoalActivityChange {
+  readonly sessionId: string
+  readonly goal?: GoalActivationRef
+}
+
+/**
+ * Optional goal read face. A deployment without goals simply has no automatic
+ * continuation to wait for, so the notifier treats the face as absent rather
+ * than requiring it.
+ */
+export interface NotifierGoalActivity {
+  read(sessionId: string): Promise<GoalActivationRef | undefined>
+  subscribe(listener: (change: GoalActivityChange) => void): () => void
+}
 
 export interface NotifierChannels {
   notify(dispatch: {
@@ -55,6 +80,7 @@ export interface NotifierStoreDeps {
   settings: NotifierSettingsScope
   channels: NotifierChannels
   env: NotifierEnv
+  goals?: NotifierGoalActivity
 }
 
 function basenameOf(cwd: string): string {
@@ -78,6 +104,9 @@ export class NotifierStore {
   #previous: ReadonlyMap<string, SessionFacts> = new Map()
   readonly #completions = new Map<string, Completion>()
   readonly #waiting = new Map<string, WaitingReminder>()
+  readonly #goalActivation = new Map<string, GoalActivationRef>()
+  readonly #goalReads = new Set<string>()
+  #attention: readonly [boolean, number] | undefined
   #cancelFlush: (() => void) | undefined
   #cancelReminder: (() => void) | undefined
   #disposers: Array<() => void> = []
@@ -88,9 +117,10 @@ export class NotifierStore {
   }
 
   start(): () => void {
-    const { status, settings, env } = this.#deps
+    const { status, settings, env, sessions, goals } = this.#deps
     this.#disposers = [
       status.subscribe(() => { this.onStatus(false) }),
+      sessions.list.subscribe(() => { this.onList() }),
       settings.subscribe(() => { this.refresh() }),
       env.onFocusChange(() => { this.#onFocusChange() }),
     ]
@@ -98,6 +128,7 @@ export class NotifierStore {
     // either boolean in the public table.
     const reading = status.reading?.state
     if (reading) this.#disposers.push(reading.subscribe(() => { this.onStatus(false) }))
+    if (goals) this.#disposers.push(goals.subscribe(change => { this.#onGoalChange(change) }))
     this.onStatus(true)
     return () => { this.dispose() }
   }
@@ -108,6 +139,7 @@ export class NotifierStore {
     for (const [id, event] of this.#completions) {
       if (!this.#canDeliver(config) || !this.enabledFor(config, event)) this.#completions.delete(id)
     }
+    if (this.#completions.size > 0) this.#scheduleFlush()
     const changed = this.#syncWaiting(config)
     if (changed) this.#scheduleFlush()
     this.#scheduleReminder()
@@ -123,6 +155,9 @@ export class NotifierStore {
     this.#disposers = []
     this.#completions.clear()
     this.#waiting.clear()
+    this.#goalActivation.clear()
+    this.#goalReads.clear()
+    this.#attention = undefined
     this.#deps.channels.setAttention(false, 0)
   }
 
@@ -172,9 +207,13 @@ export class NotifierStore {
     const events = diffFacts(this.#previous, next, { baseline })
     this.#previous = next
     const config = this.config()
+    const list = this.#deps.sessions.list.getSnapshot()
     this.#syncWaiting(config)
     for (const event of events) {
       if (event.kind !== 'completed' && event.kind !== 'failed') continue
+      // A subagent's turn is part of its parent conversation, not a finished
+      // conversation of its own. Only root sessions may raise a completion.
+      if (list.byId[event.sessionId]?.origin === 'subagent') continue
       // Only a live interaction survives a focused arrival. Priority alone
       // says nothing about whether an event can be deferred.
       if (this.#canDeliver(config) && this.enabledFor(config, event)) {
@@ -182,9 +221,121 @@ export class NotifierStore {
         this.#completions.set(event.sessionId, { ...event, turn })
       }
     }
-    if (events.length > 0) this.#scheduleFlush()
+    if (events.length > 0 || this.#completions.size > 0) this.#scheduleFlush()
     this.#scheduleReminder()
     this.publishAttention()
+  }
+
+  /** The session list carries the inbox, goal and delegation facts quiescence depends on. */
+  onList(): void {
+    if (this.#done) return
+    if (this.#completions.size > 0) {
+      const config = this.config()
+      for (const event of this.#completions.values()) {
+        if (this.#currentCompletion(event, config) && this.#settled(event.sessionId)) {
+          this.#scheduleFlush()
+          break
+        }
+      }
+    }
+    this.publishAttention()
+  }
+
+  #onGoalChange(change: GoalActivityChange): void {
+    if (this.#done) return
+    if (change.goal === undefined) this.#goalActivation.delete(change.sessionId)
+    else this.#goalActivation.set(change.sessionId, change.goal)
+    if (this.#completions.size > 0) this.#scheduleFlush()
+    this.publishAttention()
+  }
+
+  #projectionValues(sessionId: string, list: SessionListStateLike): SessionProjectionValuesLike | undefined {
+    return list.projectionsBySession?.[sessionId]?.values ?? list.byId[sessionId]?.projectionValues
+  }
+
+  /** Queued input (user, goal round, or a delivered subagent result) is still work to run. */
+  #hasQueuedInput(sessionId: string, list: SessionListStateLike): boolean {
+    const inbox = this.#projectionValues(sessionId, list)?.inbox
+    if (inbox === undefined || inbox === null) return false
+    return (inbox['next-turn']?.length ?? 0) + (inbox['next-step']?.length ?? 0) > 0
+  }
+
+  /**
+   * An active goal continues automatically only while its live process-local
+   * activation is `armed`. The durable projection carries the exact ref; the
+   * optional goal face answers the live activation and forwards changes.
+   */
+  #goalContinuing(sessionId: string, list: SessionListStateLike): boolean {
+    const goal = this.#projectionValues(sessionId, list)?.goal?.goal
+    if (goal === undefined || goal.phase !== 'active') return false
+    if (typeof goal.id !== 'string' || typeof goal.revision !== 'number') return false
+    const cached = this.#goalActivation.get(sessionId)
+    if (cached !== undefined && cached.id === goal.id && cached.revision === goal.revision) {
+      return cached.activation === 'armed'
+    }
+    const goals = this.#deps.goals
+    if (goals === undefined) return false
+    if (!this.#goalReads.has(sessionId)) {
+      this.#goalReads.add(sessionId)
+      const fallback: GoalActivationRef = { id: goal.id, revision: goal.revision, activation: 'disarmed' }
+      const settle = (result: GoalActivationRef | undefined): void => {
+        if (this.#done) return
+        this.#goalReads.delete(sessionId)
+        this.#goalActivation.set(sessionId, result ?? fallback)
+        if (this.#completions.size > 0) this.#scheduleFlush()
+        this.publishAttention()
+      }
+      let pending: Promise<GoalActivationRef | undefined>
+      try {
+        pending = goals.read(sessionId)
+      } catch {
+        pending = Promise.resolve(undefined)
+      }
+      void pending.then(settle, () => { settle(undefined) })
+    }
+    // Unknown until the authoritative live read settles.
+    return true
+  }
+
+  /** Subagent sessions whose direct or indirect creator is this session. */
+  #descendants(rootId: string, list: SessionListStateLike): Set<string> {
+    const children = new Map<string, string[]>()
+    for (const row of Object.values(list.byId)) {
+      if (row.origin !== 'subagent' || typeof row.parentId !== 'string') continue
+      const group = children.get(row.parentId)
+      if (group === undefined) children.set(row.parentId, [row.id])
+      else group.push(row.id)
+    }
+    const seen = new Set<string>()
+    const stack = [...(children.get(rootId) ?? [])]
+    while (stack.length > 0) {
+      const id = stack.pop()!
+      if (seen.has(id)) continue
+      seen.add(id)
+      stack.push(...(children.get(id) ?? []))
+    }
+    return seen
+  }
+
+  /** Anything that will still run or already runs makes one session non-quiescent. */
+  #sessionBusy(sessionId: string, list: SessionListStateLike): boolean {
+    const status = this.#deps.status.getSnapshot().get(sessionId)
+    const row = list.byId[sessionId]
+    // The status table follows every live Agent; a list row is only a fallback
+    // before that Agent establishes its running state.
+    if ((status?.running ?? row?.running) === true) return true
+    if (this.#hasQueuedInput(sessionId, list)) return true
+    return this.#goalContinuing(sessionId, list)
+  }
+
+  /** A completion is due only when the conversation and its whole subagent tree are quiescent. */
+  #settled(sessionId: string): boolean {
+    const list = this.#deps.sessions.list.getSnapshot()
+    if (this.#sessionBusy(sessionId, list)) return false
+    for (const child of this.#descendants(sessionId, list)) {
+      if (this.#sessionBusy(child, list)) return false
+    }
+    return true
   }
 
   /** One state machine per live interaction. A replacement inherits the
@@ -243,6 +394,8 @@ export class NotifierStore {
       this.#scheduleReminder()
     } else if (this.#waiting.size > 0) {
       this.flush()
+    } else if (this.#completions.size > 0) {
+      this.#scheduleFlush()
     }
     this.publishAttention()
   }
@@ -261,9 +414,19 @@ export class NotifierStore {
     this.#cancelFlush?.()
     this.#cancelFlush = undefined
     const config = this.config()
-    const completions = [...this.#completions.values()]
+    if (!this.#canDeliver(config)) {
+      this.#completions.clear()
+      return
+    }
+    const ready: Completion[] = []
+    const held = new Map<string, Completion>()
+    for (const event of this.#completions.values()) {
+      if (!this.#currentCompletion(event, config)) continue
+      if (this.#settled(event.sessionId)) ready.push(event)
+      else held.set(event.sessionId, event)
+    }
     this.#completions.clear()
-    if (!this.#canDeliver(config)) return
+    for (const [id, event] of held) this.#completions.set(id, event)
     const now = this.#deps.env.now()
     const status = this.#deps.status.getSnapshot()
     const due: WaitingReminder[] = []
@@ -278,8 +441,7 @@ export class NotifierStore {
       }
     }
 
-    const candidate = due[0] ?? completions
-      .filter(event => this.#currentCompletion(event, config))
+    const candidate = due[0] ?? ready
       .sort((a, b) => PRIORITY[b.kind] - PRIORITY[a.kind])[0]
     // Other due interactions were included in the merged notification too.
     for (const event of due) {
@@ -333,14 +495,20 @@ export class NotifierStore {
   publishAttention(): void {
     if (this.#done) return
     const config = this.config()
+    const list = this.#deps.sessions.list.getSnapshot()
     let count = 0
-    for (const facts of this.#previous.values()) {
-      if (facts.unread && (facts.failed ? config.events.failed : config.events.completed)) count += 1
-      else if (facts.pendingKey !== undefined
-        && this.enabledFor(config, { kind: eventKindOfInteraction(facts.pendingKind), sessionId: '' })) count += 1
+    for (const [sessionId, facts] of this.#previous) {
+      if (facts.unread && (facts.failed ? config.events.failed : config.events.completed)) {
+        // A subagent is part of its parent conversation, and a conversation
+        // that is still running or will continue on its own does not need you.
+        if (list.byId[sessionId]?.origin !== 'subagent' && this.#settled(sessionId)) count += 1
+      } else if (facts.pendingKey !== undefined
+        && this.enabledFor(config, { kind: eventKindOfInteraction(facts.pendingKind), sessionId })) count += 1
     }
     const active = config.enabled && config.titleFlash && count > 0
       && (config.condition === 'always' || !this.#deps.env.viewVisible())
+    if (this.#attention !== undefined && this.#attention[0] === active && this.#attention[1] === count) return
+    this.#attention = [active, count]
     this.#deps.channels.setAttention(active, count)
   }
 }
